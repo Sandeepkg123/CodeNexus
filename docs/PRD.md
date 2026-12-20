@@ -240,7 +240,7 @@ Priority key:
 | Risk | Impact | Mitigation |
 |---|---|---|
 | A weak system prompt | Agent quality | Iterate on the prompt in `graph/prompt.js`. Keep a set of 10 test prompts. |
-| LLM model quality or cost (DeepSeek through OpenRouter) | Broken output or high spend | Make the model configurable (`LLM_MODEL`). Track the success rate. **Open decision D1.** |
+| LLM model quality, cost or outages (OmniRoute, then Groq) | Broken output, high spend or failed requests | The models are configurable (`OMNIROUTE_MODELS`, `GROQ_MODELS`), and a failing model hands the step to the next one. Track the success rate. D1 is decided. |
 | Terminal = remote code execution | A security incident | P0 env allowlist and auth. P2 sandbox **before** public launch. Keep the deployed demo private until then. |
 | Cross-site cookie blocking with two CloudFront domains | Login broken in Safari and Chrome | Single distribution or a custom domain (system-design §10) |
 | AWS cost of always-on Fargate, ALB and ElastiCache | Surprise bills | Scale to zero. Set a budget alarm. |
@@ -248,7 +248,7 @@ Priority key:
 
 ## 13. Open questions
 
-1. **D1:** which LLM provider and model? Default: OpenRouter `deepseek/deepseek-chat`.
+1. **D1 (decided):** which LLM provider and model? OmniRoute first, Groq as the fallback, no OpenRouter.
 2. **D2:** build all at once, or phase by phase with a review after each? Default: phase by phase.
 3. **D3:** deploy with two CloudFront distributions or with a single one? Default: single.
 4. **D5:** keep 10 credits per request, or price by tokens?

@@ -6,7 +6,7 @@ Guidance for Claude Code when working in this repository.
 
 **CodeNexus** is a browser code editor with an AI coding agent, similar to Cursor or Bolt. It is a MERN microservices app.
 
-**Status (2026-12-20):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real Firebase, OpenRouter and Razorpay testing is waiting for credentials. The per-phase progress table is in `docs/implementation-plan.md`.
+**Status (2026-12-20):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real Firebase, LLM (OmniRoute, Groq) and Razorpay testing is waiting for credentials. The per-phase progress table is in `docs/implementation-plan.md`.
 
 ## Read first
 
@@ -29,7 +29,7 @@ If code and the API or DB doc disagree, fix one of them in the same change. Don'
 | auth | 8001 | `backend/services/auth/` | Firebase `verifyIdToken`, sessions, **only writer of credits** |
 | project | 8002 | `backend/services/project/` | Project CRUD and star, Redis list cache |
 | file | 8003 | `backend/services/file/` | File and folder tree (adjacency list, soft delete) |
-| ai | 8004 | `backend/services/ai/` | LangGraph agent (one agent node plus ToolNode), 6 file tools, SSE |
+| ai | 8004 | `backend/services/ai/` | LangGraph agent (one agent node plus ToolNode), 6 file tools, SSE. LLM: OmniRoute models, then Groq, falling back per step. |
 | terminal | 8005 | `backend/services/terminal/` | Socket.IO + node-pty. Syncs the project to `WORKSPACE_ROOT/<projectId>`. |
 | payment | 8006 | `backend/services/payment/` | Razorpay orders and verify |
 | redis | 6379 | docker compose | Sessions and caches |
@@ -51,7 +51,7 @@ cd backend && docker build --platform linux/amd64 -t <name> -f services/<svc>/Do
 ```
 
 Each service reads its own `.env` (copy from `.env.example`). Running **without credentials**:
-- AI: `LLM_PROVIDER=mock` in `services/ai/.env` gives a scripted model (development only).
+- AI: `LLM_PROVIDER=mock` in `services/ai/.env` gives a scripted model (development only). The default, `omniroute,groq`, needs `OMNIROUTE_BASE_URL`, `OMNIROUTE_API_KEY` and `OMNIROUTE_MODELS`, and/or `GROQ_API_KEY`; a provider missing any of them is skipped, and with none left chat returns `503 AI_NOT_CONFIGURED`.
 - Login: set `FIREBASE_AUTH_EMULATOR_HOST` and `FIREBASE_PROJECT_ID` in `services/auth/.env`, and `VITE_FIREBASE_AUTH_EMULATOR_URL` in `frontend/.env`. Development only; auth refuses the emulator when `NODE_ENV=production`.
 - Payments return `503 PAYMENTS_NOT_CONFIGURED` until the Razorpay keys are set.
 
@@ -120,6 +120,8 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
   - The gateway also drops `Expect: 100-continue`, which broke proxied uploads.
   - Keep the preview iframe sandboxed **without** `allow-same-origin`. Storage works through the injected in-memory shim.
   - Docker images use `CMD ["node", "index.js"]`, not `npm start`, so SIGTERM reaches Node.
+  - `@langchain/openai` 1.9 switches some model names to the Responses API on its own. OmniRoute and Groq are used through chat completions only, so every `ChatOpenAI` sets `useResponsesApi: false`.
+  - Groq validates tool arguments against the JSON schema on its side and rejects the whole response (400 `tool_use_failed`). A field a model may send as `null`, like `create_file`'s `parentId`, must be `.nullable()`.
 
 The full list is in `docs/system-design.md` §12.
 
@@ -133,7 +135,7 @@ The full list is in `docs/system-design.md` §12.
 
 ## Open decisions (ask the user; don't assume)
 
-- **D1:** LLM provider and model. The default is OpenRouter `deepseek/deepseek-chat`.
+- **D1 (decided):** LLM provider and model. OmniRoute first (`OMNIROUTE_MODELS` in order), Groq as the fallback (`GROQ_MODELS`), no OpenRouter.
 - **D2:** build everything at once, or phase by phase. The default is phase by phase.
 - **D3:** a single CloudFront distribution (recommended) or two separate ones.
 - **D4:** the terminal on AWS before the sandbox exists. The default is local use only, or a private demo.

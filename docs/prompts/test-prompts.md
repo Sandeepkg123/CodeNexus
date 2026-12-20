@@ -1,6 +1,6 @@
 # AI test prompts
 
-Run these against the real model (`LLM_PROVIDER=openrouter`) after any change to `services/ai/graph/prompt.js`, `graph/tools.js` or `utils/llm.js`. Use a **new, empty project** for each prompt unless it says otherwise.
+Run these against the real models (`LLM_PROVIDER=omniroute,groq`, the default; the AI log names the model that answered after a fallback) after any change to `services/ai/graph/prompt.js`, `graph/tools.js` or `utils/llm.js`. Use a **new, empty project** for each prompt unless it says otherwise.
 
 For every prompt, also check:
 - Credits drop by exactly `AI_CREDIT_COST` (10), in the top bar, `GET /api/me` and Mongo.
