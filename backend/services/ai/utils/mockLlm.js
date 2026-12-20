@@ -93,7 +93,7 @@ class MockToolModel {
 
     return new AIMessage(
       "Done (mock model): I wrote `index.html`, `style.css` and `script.js`, a small page with a live clock. " +
-        "Open the Preview to see it. Set LLM_PROVIDER=openrouter and OPENROUTER_API_KEY to use the real AI."
+        "Open the Preview to see it. Set LLM_PROVIDER=omniroute,groq and the OMNIROUTE_* / GROQ_* keys to use the real AI."
     );
   }
 }
