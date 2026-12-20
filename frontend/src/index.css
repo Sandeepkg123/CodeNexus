@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+/* Design tokens. Dark theme only. */
+@theme {
+  --color-canvas: #0b1020;
+  --color-panel: #111729;
+  --color-panel-2: #161d33;
+  --color-line: #232b45;
+  --color-muted: #8b93ad;
+  --color-accent: #38bdf8;
+  --color-accent-2: #8b5cf6;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: #e2e8f0;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Slim scrollbars for panels. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2b3454 transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #2b3454;
+  border-radius: 8px;
+}
+
+.bg-brand {
+  background-image: linear-gradient(135deg, var(--color-accent), var(--color-accent-2));
+}
+.text-brand {
+  background-image: linear-gradient(135deg, var(--color-accent), var(--color-accent-2));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Markdown-ish rendering inside AI chat bubbles. */
+.chat-content code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: rgb(255 255 255 / 0.08);
+  padding: 0.1em 0.35em;
+  border-radius: 0.3em;
+}
+
+/* xterm fills its container. */
+.xterm {
+  height: 100%;
+  padding: 6px 8px;
+}
