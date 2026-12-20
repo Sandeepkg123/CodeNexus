@@ -83,6 +83,14 @@ async function writeManifest(projectId, paths) {
   await fs.writeFile(path.join(MANIFEST_DIR, `${projectId}.json`), JSON.stringify(paths), "utf8");
 }
 
+/** True when the file on disk already holds exactly this content. */
+async function isSameContent(target, stat, content) {
+  const wanted = Buffer.from(content ?? "", "utf8");
+  if (stat.size !== wanted.length) return false;
+  const current = await fs.readFile(target).catch(() => null);
+  return current !== null && current.equals(wanted);
+}
+
 /**
  * Write the project to disk. Returns { root, fileCount }.
  * Throws WorkspaceError for "not found" or unsafe content.
@@ -119,6 +127,9 @@ export async function syncProject({ projectId, userId }) {
     // Never write through a symlink planted in the workspace.
     const stat = await fs.lstat(target).catch(() => null);
     if (stat?.isSymbolicLink() || stat?.isDirectory()) await fs.rm(target, { recursive: true, force: true });
+    // Skip files that are already up to date, so a re-sync after one save
+    // doesn't touch every file (a running `npm run dev` would restart).
+    else if (stat?.isFile() && (await isSameContent(target, stat, entry.content))) continue;
     await fs.writeFile(target, entry.content, "utf8");
   }
 
