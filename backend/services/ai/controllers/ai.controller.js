@@ -148,9 +148,13 @@ export async function chat(req, res) {
     console.error(`[ai] request ${requestId} failed:`, stepLimit ? "step limit reached" : err);
 
     // Refund when the run failed before changing any file. Otherwise the request counts as used.
+    let refunded = false;
     if (!wroteFiles) {
-      const refunded = await refundCredits({ userId, amount: AI_CREDIT_COST, referenceId: requestId });
-      if (refunded !== null) credits = refunded;
+      const balance = await refundCredits({ userId, amount: AI_CREDIT_COST, referenceId: requestId });
+      if (balance !== null) {
+        credits = balance;
+        refunded = true;
+      }
     }
 
     sendEvent(res, "error", {
@@ -159,7 +163,7 @@ export async function chat(req, res) {
       message: stepLimit
         ? "The AI needed too many steps for this request. Try splitting it into smaller tasks."
         : "The AI request failed. Please try again.",
-      refunded: !wroteFiles,
+      refunded,
       credits,
     });
   } finally {
