@@ -38,6 +38,33 @@ function resolve(baseDir, ref) {
 const isExternal = (ref) => /^(https?:)?\/\//i.test(ref) || /^data:/i.test(ref);
 const attr = (tag, name) => tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, "i"))?.[1];
 
+// The iframe is sandboxed without allow-same-origin, so touching localStorage
+// or sessionStorage throws a SecurityError. Swap in in-memory versions so apps
+// like a todo list still run. Data lasts until the preview reloads.
+const STORAGE_SHIM = `<script>(function () {
+  function memoryStorage() {
+    var data = Object.create(null);
+    return {
+      getItem: function (k) { k = String(k); return k in data ? data[k] : null; },
+      setItem: function (k, v) { data[String(k)] = String(v); },
+      removeItem: function (k) { delete data[String(k)]; },
+      clear: function () { data = Object.create(null); },
+      key: function (i) { var keys = Object.keys(data); return i < keys.length ? keys[i] : null; },
+      get length() { return Object.keys(data).length; }
+    };
+  }
+  ["localStorage", "sessionStorage"].forEach(function (name) {
+    try { window[name].getItem("__probe__"); }
+    catch (e) { try { Object.defineProperty(window, name, { value: memoryStorage(), configurable: true }); } catch (e2) {} }
+  });
+})();</script>`;
+
+function injectFirst(html, snippet) {
+  if (/<head(\s[^>]*)?>/i.test(html)) return html.replace(/<head(\s[^>]*)?>/i, (tag) => `${tag}\n${snippet}`);
+  if (/<html(\s[^>]*)?>/i.test(html)) return html.replace(/<html(\s[^>]*)?>/i, (tag) => `${tag}\n${snippet}`);
+  return snippet + html;
+}
+
 /** Returns { html } or { error } describing why there is nothing to preview. */
 export function buildPreview(tree, overrides) {
   const files = flattenFiles(tree, overrides);
@@ -65,5 +92,5 @@ export function buildPreview(tree, overrides) {
     return `<script${before}${after} data-file="${src}">\n${js.replace(/<\/script/gi, "<\\/script")}\n</script>`;
   });
 
-  return { html, files };
+  return { html: injectFirst(html, STORAGE_SHIM), files };
 }
