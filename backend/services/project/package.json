@@ -1,0 +1,12 @@
+{
+  "name": "codenexus-project-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Project service: project CRUD, starring and the dashboard list cache",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  }
+}
