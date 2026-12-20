@@ -28,6 +28,11 @@ export function proxyTo(target, { decorate, ...options } = {}) {
       // (curl sends it for bodies over 1 MB) makes the upstream send an interim
       // 100 response, which breaks express-http-proxy with ERR_HTTP_HEADERS_SENT.
       delete proxyReqOpts.headers.expect;
+      // express-http-proxy sends "Connection: close", but Node's default agent
+      // (keepAlive since Node 19) still reuses the socket. Every second request
+      // then failed with a bare 400 from the upstream's HTTP parser. Use a
+      // fresh connection per proxied request instead.
+      proxyReqOpts.agent = false;
       if (decorate) decorate(proxyReqOpts.headers, srcReq);
       return proxyReqOpts;
     },
