@@ -237,7 +237,7 @@
   - `normalizeCols` (20–500, default 80) and `normalizeRows` (5–200, default 30)
   - `getTree`, which returns the raw array (`Array.isArray(data) ? data : []`)
   - `writeNodes`, which uses `node.name` and resolves each path, checking that it stays inside the workspace
-  - `syncProject`, which wipes the workspace (`rm -rf`) and then writes the root's children
+  - `syncProject`, which writes the root's children and deletes files removed since the last sync, using a manifest in `WORKSPACE_ROOT/.manifests/` (**implemented instead of the planned `rm -rf` wipe**, which also deleted `node_modules` on every open)
 - [ ] `terminal:init`:
   - kill any old pty
   - sync
