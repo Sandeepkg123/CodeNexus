@@ -1,0 +1,125 @@
+# CLAUDE.md
+
+Guidance for Claude Code when working in this repository.
+
+## Project
+
+**CodeNexus** is a browser code editor with an AI coding agent, similar to Cursor or Bolt. It is a MERN microservices app.
+
+**Status (2026-12-20):** design docs only. **No application code exists yet.** Build phase by phase, following `docs/implementation-plan.md`.
+
+## Read first
+
+| Doc | Owns |
+|---|---|
+| `docs/PRD.md` | Features, requirement IDs (AUTH-1, AI-8…), plans and credits rules, scope |
+| `docs/system-design.md` | Architecture, flows, AI graph, security model, AWS topology, **§12 design decisions**, open decisions |
+| `docs/api-design.md` | **Source of truth** for routes, request and response shapes, SSE events, Socket.IO events, internal calls and env vars |
+| `docs/database-design.md` | **Source of truth** for Mongo schemas, indexes and Redis keys |
+| `docs/implementation-plan.md` | Phases 0–12 with checklists and a runnable **Check** for each phase |
+
+If code and the API or DB doc disagree, fix one of them in the same change. Don't let them drift.
+
+## Architecture (quick reference)
+
+| Component | Port | Path | Notes |
+|---|---|---|---|
+| frontend | 5173 | `frontend/` | React + Vite + Tailwind v4, Redux Toolkit, Monaco, xterm.js |
+| gateway | 8000 | `backend/gateway/` | The only public entry point. `protect` (cookie → Redis) and `x-user-id` injection. WebSocket upgrade for `/socket.io/`. |
+| auth | 8001 | `backend/services/auth/` | Firebase `verifyIdToken`, sessions, **only writer of credits** |
+| project | 8002 | `backend/services/project/` | Project CRUD and star, Redis list cache |
+| file | 8003 | `backend/services/file/` | File and folder tree (adjacency list, soft delete) |
+| ai | 8004 | `backend/services/ai/` | LangGraph agent (one agent node plus ToolNode), 6 file tools, SSE |
+| terminal | 8005 | `backend/services/terminal/` | Socket.IO + node-pty. Syncs the project to `WORKSPACE_ROOT/<projectId>`. |
+| payment | 8006 | `backend/services/payment/` | Razorpay orders and verify |
+| redis | 6379 | docker compose | Sessions and caches |
+| MongoDB | — | Atlas | One DB per service: `auth`, `project`, `file`, `payment` |
+
+Shared code lives in `backend/shared/` (`redis.js`, `db.js`, `internal.js`). Dockerfiles build from the `backend/` context.
+
+## Commands (planned; update this file once they exist)
+
+```bash
+docker compose up -d redis                       # local Redis
+cd backend/<gateway|services/x> && npm run dev   # each service (nodemon)
+cd frontend && npm run dev                       # :5173
+docker build --platform linux/amd64 -t <name> -f services/<svc>/Dockerfile .   # run from backend/
+```
+
+## Conventions
+
+- **ESM everywhere:** `"type": "module"`, and `import … from "./x.js"` with the `.js` extension.
+- **Identity:**
+  - Services get the user **only** from the `x-user-id` header that the gateway sets.
+  - Never trust a `userId` from a request body, a query string or a Socket.IO payload.
+  - The gateway strips any `x-user-id` and `x-internal-key` the client sends.
+- **Ownership:**
+  - Every query on user data filters by `owner` / `userId`.
+  - A resource the caller doesn't own, or an invalid ObjectId, returns **404**, never 403 and never a 500 CastError.
+- **Responses:**
+  - Success returns the resource itself (a document or an array) or `{ message }`.
+  - Errors are `{ message, code? }`. Codes are in api-design §11.
+  - Lists return `[]`, never `null`.
+- **Internal routes:**
+  - Privileged routes live under `/internal/*` and need `x-internal-key` (middleware `requireInternalKey`).
+  - The gateway answers 404 for any `/internal` path.
+  - Service-to-service calls go straight to the service URL env vars, never through the gateway.
+- **Credits:**
+  - Change them only through auth's `/internal/credits/{deduct,add}`, using atomic `$inc`.
+  - Adds are idempotent on `referenceId`.
+  - After a change, refresh every session in `userSessions:<userId>` with get, merge, then `SET … KEEPTTL`.
+- **Redis:** values are JSON strings, so always `JSON.parse` on read. Key names are exactly those in database-design §3.
+- **Cookies:** use camelCase `httpOnly`, `secure`, `sameSite`, and pass the same options to `clearCookie`.
+- **SSE (AI chat):**
+  - The client uses `fetch` POST with `credentials: "include"`, not `EventSource`.
+  - The server writes `event: <type>\ndata: <json>\n\n`, plus a `: ping` heartbeat every 15 s.
+  - The event names are fixed: `start`, `tool_start`, `folder_created`, `file_created`, `file_updated`, `file_deleted`, `message`, `done`, `error`.
+- **Socket.IO (terminal):**
+  - `terminal:init {projectId, cols, rows}`, `terminal:ready`, `terminal:data`, `terminal:write`, `terminal:resize`.
+  - The client always connects **through the gateway** with `transports: ["websocket"]`.
+- **AI tools:**
+  - They are closures over `{ projectId, userId }` and return JSON strings.
+  - They **return** `{ success: false, error }` instead of throwing.
+  - The LLM is configured in exactly one file, `services/ai/utils/llm.js`.
+- **Env vars:**
+  - Names come from api-design §10.
+  - Every service has a committed `.env.example`. Real `.env` files are never committed.
+- **Frontend API calls:** use the axios instance in `src/utils/axios.js` (`withCredentials: true`). SSE is the only exception.
+
+## Gotchas (known pitfalls; don't introduce them)
+
+- Never expose credit endpoints under `/api/auth/user/*`. Keep them internal.
+- Never trust a `userId` from the client in the terminal, or pass `{...process.env}` to the shell. Authenticate the upgrade at the gateway, and give the pty an allowlisted env.
+- Chat must stop when the credit deduction fails. Return 402 `INSUFFICIENT_CREDITS` before streaming.
+- Don't rebuild the session from `select("credits")`: that wipes name, email and avatar. Merge into the session instead.
+- Payment verify must credit `payment.userId`, not the caller, with an atomic status change. Use `findOneAndUpdate` from `created` and set `creditsAppliedAt`.
+- Mount the payment router with `app.use`, not `app.get`. `Payment.credits` is required.
+- Write `sameSite` in camelCase. Express ignores a lowercase `samesite`.
+- `fetch` needs `credentials: "include"`, not `true`.
+- The SSE parser must `split("\n")` each event.
+- `/tree/:projectId` returns a **raw array**, so the terminal must not read `data.tree`.
+- Trimming history with `slice(-12)` can orphan `tool_calls`. Cut only at safe boundaries.
+- CloudFront for the backend needs CachingDisabled and AllViewer.
+- SPA fallback: with two distributions, map **403** and 404 to `/index.html` on the frontend distribution. With a single distribution, use a CloudFront Function instead. Custom error responses apply distribution-wide and would turn API 404s into `index.html`.
+- The gateway's ECS task needs `REDIS_URL` too.
+- React preview (`npm run dev` on `localhost:5174`) works **only locally**.
+
+The full list is in `docs/system-design.md` §12.
+
+## Working agreements
+
+- Build one phase at a time. Run that phase's **Check** before starting the next.
+- Keep the existing names, ports, routes and UI unless a §12 decision says otherwise.
+- Never commit `.env`, `serviceAccountKey*.json` or keys. Docker images use `.dockerignore`.
+- Don't deploy the terminal publicly until the Phase 12 sandbox exists. From the shell, a user can call internal services (`file:8003`…) directly and forge `x-user-id`; the env allowlist doesn't stop that.
+- Before adding a dependency, check that it isn't already in `backend/package.json`.
+
+## Open decisions (ask the user; don't assume)
+
+- **D1:** LLM provider and model. The default is OpenRouter `deepseek/deepseek-chat`.
+- **D2:** build everything at once, or phase by phase. The default is phase by phase.
+- **D3:** a single CloudFront distribution (recommended) or two separate ones.
+- **D4:** the terminal on AWS before the sandbox exists. The default is local use only, or a private demo.
+- **D5:** credit cost. The default is 10 per AI request.
+- **D6:** whether to persist chat history.
+- The system prompt lives in `services/ai/graph/prompt.js`.
