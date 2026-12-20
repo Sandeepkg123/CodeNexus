@@ -258,6 +258,8 @@ Rules
 - **Root folder:**
   - It has `parentId: null`, and its name is the project name.
   - Each project has exactly one; `create-root-folder` returns the existing one instead of making a duplicate.
+  - It can't be deleted: `DELETE /api/file/:id` on the root returns `400`. Deleting the project removes it (`DELETE /project/:projectId`).
+  - A `parentId` of `null` in `create-folder` or `create-file` means the root.
 - **parentId:** must be a non-deleted **folder** in the same project, owned by the same user. Otherwise `400 { code: "INVALID_PARENT" }`.
 - **Names:**
   - Trimmed and 1–255 characters.
@@ -268,13 +270,14 @@ Rules
   - It is the text after the last `.` when the name has a dot that is not its first character. Otherwise it is `""`.
   - **Change:** not `name.split(".").pop()`, which turns `Dockerfile` into extension `"Dockerfile"`.
 - **Language:**
-  - It comes from the body when given. Otherwise it comes from the extension map in [database-design.md §2.4](database-design.md#24-file-file-db--files), falling back to `"plaintext"`.
+  - It comes from the body when given (a body value of `"plaintext"` counts as not given). Otherwise it comes from the extension map in [database-design.md §2.4](database-design.md#24-file-file-db--files), falling back to `"plaintext"`.
   - Monaco uses this value.
 - **Size:** `size = Buffer.byteLength(content, "utf8")`, recomputed on every content update.
 - **Tree:**
   - Built from a single query.
   - Within each folder: folders first, then names in case-insensitive ascending order.
   - Map keys use `String(id)`. A `toString` without parentheses would break the lookup.
+  - An invalid or unknown `projectId` returns `200 []`, so a list is never `null`.
 - **Rename:** the extension and language are recomputed when `name` changes.
 
 ---
@@ -311,6 +314,7 @@ Checks before streaming. These return plain JSON responses, not SSE.
 | 404 | `{ message: "Project not found" }` | **Change (P1):** the project service `GET /:id` with `x-user-id` fails |
 | 402 | `{ message: "Insufficient credits", code: "INSUFFICIENT_CREDITS" }` | the deduction is refused. **Change:** the AI never runs after a failed deduction. |
 | 502 | `{ message: "Credits service unavailable", code: "UPSTREAM_ERROR" }` | the auth service can't be reached |
+| 503 | `{ message, code: "AI_NOT_CONFIGURED" }` | the LLM isn't configured (no `OPENROUTER_API_KEY`). Checked **before** charging, so nothing is deducted. |
 
 Credits are deducted (`AI_CREDIT_COST`, default 10) **before** streaming starts. The deduction uses `referenceId = requestId` (a UUID made for this request).
 
@@ -337,12 +341,14 @@ Events
 | `start` | Right after the headers | `{ success: true, message: "AI started", requestId }` |
 | `tool_start` | The agent asked for a tool; one event per call | `{ tool: "create_file", args: { … } }` |
 | `folder_created` | `create_folder` succeeded | `{ success: true, operation: "folder_created", folder: { id, parentId, name, type } }` |
-| `file_created` | `create_file` succeeded | `{ success: true, operation: "file_created", file: { id, parentId, name, type, language, extension, content } }` |
-| `file_updated` | `update_file` succeeded | `{ success: true, operation: "file_updated", file: { … } }` |
-| `file_deleted` | `delete_file` succeeded | `{ success: true, operation: "file_deleted", file: { id, name } }` |
+| `file_created` | `create_file` succeeded | `{ success: true, operation: "file_created", file: { id, parentId, name, type, language, extension, size } }` |
+| `file_updated` | `update_file` succeeded | `{ success: true, operation: "file_updated", file: { id, parentId, name, type, language, extension, size } }` |
+| `file_deleted` | `delete_file` succeeded | `{ success: true, operation: "file_deleted", file: { id, name, type } }` |
 | `message` | The agent produced text | `{ content: "…" }`. May come more than once per turn; the client replaces the last assistant bubble. |
 | `done` | The graph finished | `{ success: true, message: "done", finalMessage, credits }`. **Change:** includes `credits`. |
-| `error` | A failure after the stream started | `{ success: false, message, code? }`, then the stream ends |
+| `error` | A failure after the stream started | `{ success: false, code: "AI_STEP_LIMIT" \| "AI_FAILED", message, refunded, credits }`, then the stream ends. `refunded` is true only if the refund call succeeded. |
+
+**Change:** write events and tool results carry a file **summary without `content`**. The model already knows what it wrote, and echoing whole files would bloat both the model's context and the stream. The client reloads the tree and re-fetches open tabs with `GET /api/file/:id`.
 
 - `get_tree` and `get_file` results are not sent to the client because they are read-only. There is no generic `tool_result` event.
 - **On disconnect:** `res.on("close")` sets `disconnected = true` and **aborts the graph through an `AbortController` signal** (**Change**; only stopping the stream would leave the LLM running).
@@ -354,10 +360,10 @@ What the client does with each event (`components/AIChat.jsx`)
   - Push `{ role: "tool", toolType: event, detail: data.file?.name ?? data.folder?.name }`.
   - Call `reloadTree()`.
 - `message`: if the last message is an assistant message, replace its `content`; otherwise push `{ role: "assistant", content }`.
-- `error`: show an error bubble.
+- `error`: show an error bubble, and say so when the credits were refunded.
 - `done`:
   - Stop the loading state.
-  - **Change (P1):** refresh the user with `getMe()` so the sidebar credits update.
+  - **Change (P1):** refresh the user with `getMe()` so the sidebar credits update. The client does this after **every** request (done, error, Stop or a dropped stream), because only `done` and `error` carry `credits`.
 
 Parsing the stream on the client. Each event must be split into lines:
 ```js
@@ -386,8 +392,10 @@ for (const evt of events) {
 | `get_file` | `{ fileId: z.string() }` | `GET /:id` | `{ success, file: { id, name, content, language, type, extension, parentId } }`. Not found or a folder → `{ success: false, error, instruction }`. |
 | `create_folder` | `{ name: z.string(), parentId: z.string().nullable() }` | `POST /create-folder` | `{ success, operation: "folder_created", folder }`. **Change:** a `null` parentId means the project root. |
 | `create_file` | `{ name, parentId: z.string(), content: z.string(), language: z.string().optional() }` | `POST /create-file` | `{ success, operation: "file_created", file }` |
-| `update_file` | `{ fileId, name, content }` | `POST /update/:id` | `{ success, operation: "file_updated", file }` |
-| `delete_file` | `{ fileId }` | `DELETE /:id` | `{ success, operation: "file_deleted", file: { id, name } }` |
+| `update_file` | `{ fileId, name: z.string().optional(), content }` (`name` only when renaming) | `POST /update/:id` | `{ success, operation: "file_updated", file }` |
+| `delete_file` | `{ fileId }` | `DELETE /:id` | `{ success, operation: "file_deleted", file: { id, name, type } }` |
+
+`folder` and `file` in write results are summaries `{ id, parentId, name, type, language?, extension?, size? }` without `content` (see §6.1). Only `get_file` returns content.
 
 - Tools **return** `{ success: false, error }` instead of throwing, so the model can recover. A `409 DUPLICATE_NAME` comes back as an error the model can read.
 - The tool descriptions carry these rules:
@@ -422,8 +430,8 @@ for (const evt of events) {
 
 | Direction | Event | Payload | Behaviour |
 |---|---|---|---|
-| client → server | `terminal:init` | `{ projectId, cols?: 80, rows?: 30 }` | Kill any existing pty for this socket. Fetch the tree from the file service with `x-user-id`; an empty tree means "not found". Sync it to `<WORKSPACE_ROOT>/<projectId>`. Spawn the shell. Reply `terminal:ready`. |
-| server → client | `terminal:ready` | `{ cols, rows }` | The client calls `fit()`, emits `terminal:resize` and focuses the terminal. |
+| client → server | `terminal:init` | `{ projectId, cols?: 80, rows?: 30 }` | Kill any existing pty for this socket. Fetch the tree from the file service with `x-user-id`; an empty tree means "not found". Sync it to `<WORKSPACE_ROOT>/<projectId>`: write every file, and delete files that were removed since the last sync (tracked in `<WORKSPACE_ROOT>/.manifests/<projectId>.json`), keeping `node_modules`. Spawn the shell. Reply `terminal:ready`. |
+| server → client | `terminal:ready` | `{ cols, rows }` | The client calls `fit()`, emits `terminal:resize`, and focuses the terminal unless the user is typing somewhere else (the chat box or the editor). Only now does the status dot turn green. |
 | server → client | `terminal:data` | `string` (raw pty output, may contain ANSI codes) | `terminal.write(data)` |
 | client → server | `terminal:write` | `string` (keystrokes) | `pty.write(String(data))` |
 | client → server | `terminal:resize` | `{ cols, rows }` | Ignored unless finite; `cols` clamped to 20–500 (default 80), `rows` to 5–200 (default 30); then `pty.resize` |
@@ -542,19 +550,25 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `REDIS_URL` | as gateway | as gateway |
 | | `FIREBASE_SERVICE_ACCOUNT` | base64 of the service-account JSON (**Change:** never a committed `serviceAccountKey.json`) | from Secrets Manager |
 | | `INTERNAL_API_KEY` | random 32+ bytes | from Secrets Manager |
+| | `COOKIE_SAMESITE` | unset: `strict` in development, `lax` in production | unset. Set `none` only if the frontend and API are on different sites; that forces `secure`. |
+| | `FIREBASE_AUTH_EMULATOR_HOST` · `FIREBASE_PROJECT_ID` | optional, for the Firebase Auth emulator | never; refused when `NODE_ENV=production` |
 | project | `PORT`, `MONGODB_URI` (`…/project`), `REDIS_URL` | `8002` | |
 | | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` (P1, for the delete cascade) |
 | file | `PORT`, `MONGODB_URI` (`…/file`) | `8003` | |
 | ai | `PORT` | `8004` | |
 | | `FILE_SERVICE_URL` · `AUTH_SERVICE_URL` · `PROJECT_SERVICE_URL` | `http://localhost:8003` · `:8001` · `:8002` | `http://file:8003` · `http://auth:8001` · `http://project:8002` |
+| | `LLM_PROVIDER` | `openrouter`, or `mock` for a scripted model with no API key (development only) | `openrouter` |
 | | `OPENROUTER_API_KEY` | secret | secret |
+| | `OPENROUTER_BASE_URL` | optional; default `https://openrouter.ai/api/v1` | same |
 | | `LLM_MODEL` | `deepseek/deepseek-chat` (**open decision**) | same |
-| | `AI_CREDIT_COST` · `AI_RECURSION_LIMIT` | `10` · `80` | same |
+| | `AI_CREDIT_COST` · `AI_RECURSION_LIMIT` · `AI_MAX_MESSAGES` | `10` · `80` · `24` (messages kept in the model context during a run) | same |
 | | `INTERNAL_API_KEY` | same as auth | same |
 | terminal | `PORT` | `8005` | |
 | | `FRONTEND_URL` | `http://localhost:5173` | frontend CloudFront URL (Socket.IO CORS) |
 | | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` |
 | | `WORKSPACE_ROOT` | `<os.tmpdir()>/codenexus` (default) | `/tmp/codenexus` |
+| | `MAX_TERMINALS_PER_USER` · `TERMINAL_IDLE_MINUTES` · `TERMINAL_SHELL` | `2` · `30` · `bash` (falls back to `sh`; `powershell.exe` on Windows) | same |
+| all services | `HOST` | unset: `127.0.0.1` in development, `0.0.0.0` in production | `0.0.0.0` (the compose `full` profile sets it) |
 | payment | `PORT`, `MONGODB_URI` (`…/payment`) | `8006` | |
 | | `RAZORPAY_KEY_ID` · `RAZORPAY_KEY_SECRET` | test keys | test keys, live keys later |
 | | `AUTH_SERVICE_URL` | `http://localhost:8001` | `http://auth:8001` |
@@ -563,6 +577,9 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | frontend | `VITE_SERVER_URL` | `http://localhost:8000` | `""` (same origin) or the backend CloudFront URL |
 | | `VITE_TERMINAL_SERVICE_URL` | `http://localhost:8000` | same as `VITE_SERVER_URL` (or `window.location.origin`) |
 | | `VITE_FIREBASE_API_KEY` · `_AUTH_DOMAIN` · `_PROJECT_ID` · `_STORAGE_BUCKET` · `_MESSAGING_SENDER_ID` · `_APP_ID` | Firebase web config | same |
+| | `VITE_FIREBASE_AUTH_EMULATOR_URL` | optional, dev only (e.g. `http://127.0.0.1:9099`) | — |
+
+`docker compose --profile full` reads its secrets from a gitignored root `.env` (see the root `.env.example`): `INTERNAL_API_KEY`, `FIREBASE_SERVICE_ACCOUNT`, `OPENROUTER_API_KEY`, the Razorpay keys, optional Atlas URIs, `GATEWAY_PORT` and `CODENEXUS_NODE_ENV`. Service URLs are fixed to the compose service names.
 
 **Change:** the AI and terminal services get no `MONGODB_URI`, because neither has a model.
 
@@ -576,9 +593,13 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | `INVALID_NAME` | 400 | The file or folder name failed the name check |
 | `INVALID_PARENT` | 400 | `parentId` is missing, deleted, not a folder, or in another project |
 | `DUPLICATE_NAME` | 409 | A sibling already has this name |
+| `DUPLICATE` | 409 | Any other unique-index conflict (MongoDB error 11000) |
 | `INVALID_PLAN` | 400 | Unknown plan key |
 | `INVALID_SIGNATURE` | 400 | The Razorpay signature doesn't match |
 | `PAYMENT_ALREADY_VERIFIED` | 409 | The payment is already paid and credited |
 | `CREDITS_PENDING` | 502 | Paid, but adding the credits failed; safe to retry |
 | `AI_STEP_LIMIT` | SSE `error` | The agent hit `recursionLimit` |
+| `AI_FAILED` | SSE `error` | Any other failure during the run (the LLM or a service) |
+| `AI_NOT_CONFIGURED` | 503 | The AI service has no LLM key; returned before any credits are deducted |
+| `PAYMENTS_NOT_CONFIGURED` | 503 | The payment service has no Razorpay keys |
 | `UPSTREAM_ERROR` | 502 | A dependent service or provider failed |
