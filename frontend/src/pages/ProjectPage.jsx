@@ -70,7 +70,6 @@ export default function ProjectPage() {
   const [showChat, setShowChat] = useState(true);
   const [showTerminal, setShowTerminal] = useState(true);
   const [mobileTab, setMobileTab] = useState("ai");
-  // Render one layout only, so there is one terminal socket and one chat.
   const isDesktop = useMediaQuery("(min-width: 768px)");
 
   const tabsRef = useRef(tabs);
@@ -253,16 +252,36 @@ export default function ProjectPage() {
     />
   );
   const editor = (
-    <div className="flex h-full flex-col bg-canvas">
+    <>
       {tabs.length > 0 && <EditorTabs tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onSave={saveTab} />}
       <div className="min-h-0 flex-1">
         <CodeEditor tab={tabs.find((t) => t.id === activeId)} onChange={changeTab} onSave={saveTab} />
       </div>
-    </div>
+    </>
   );
   const preview = <Preview tree={tree} overrides={overrides} />;
   const chat = <AIChat projectId={projectId} onFilesChanged={handleAiFilesChanged} />;
-  const terminal = <BottomPanel />;
+
+  // One element tree for both layouts. Toggles and the breakpoint only change classes,
+  // so the chat (and an AI request in flight) and the terminal's shell are never unmounted.
+  const mobilePanel = (key) => (mobileTab === key ? "absolute inset-0 flex flex-col" : "hidden");
+  const panelClass = isDesktop
+    ? {
+        explorer: showExplorer ? "w-60 shrink-0 border-r border-line" : "hidden",
+        editor: viewMode !== "preview" ? "flex min-w-0 flex-1 flex-col" : "hidden",
+        preview: viewMode !== "code" ? `min-w-0 flex-1 ${viewMode === "split" ? "border-l border-line" : ""}` : "hidden",
+        terminal: showTerminal ? "h-64 shrink-0 border-t border-line" : "hidden",
+        chat: showChat ? "w-[360px] shrink-0 border-l border-line" : "hidden",
+      }
+    : {
+        explorer: mobilePanel("files"),
+        editor: mobilePanel("code"),
+        preview: mobilePanel("preview"),
+        // Invisible rather than display:none, so xterm can still measure itself.
+        terminal: mobileTab === "terminal" ? "absolute inset-0" : "invisible absolute inset-0",
+        chat: mobilePanel("ai"),
+      };
+  const previewVisible = isDesktop ? viewMode !== "code" : mobileTab === "preview";
 
   return (
     <div className="flex h-full flex-col">
@@ -304,30 +323,23 @@ export default function ProjectPage() {
         </button>
       </header>
 
-      {isDesktop ? (
-      <div className="flex min-h-0 flex-1">
-        {showExplorer && <aside className="w-60 shrink-0 border-r border-line">{explorer}</aside>}
+      <div className={isDesktop ? "flex min-h-0 flex-1" : "relative min-h-0 flex-1"}>
+        <aside className={panelClass.explorer}>{explorer}</aside>
 
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex min-h-0 flex-1">
-            {viewMode !== "preview" && <div className="min-w-0 flex-1">{editor}</div>}
-            {viewMode !== "code" && <div className={`min-w-0 flex-1 ${viewMode === "split" ? "border-l border-line" : ""}`}>{preview}</div>}
+        <div className={isDesktop ? "flex min-w-0 flex-1 flex-col" : "contents"}>
+          <div className={isDesktop ? "flex min-h-0 flex-1" : "contents"}>
+            <div className={`bg-canvas ${panelClass.editor}`}>{editor}</div>
+            <div className={panelClass.preview}>{previewVisible && preview}</div>
           </div>
-          {showTerminal && <div className="h-64 shrink-0 border-t border-line">{terminal}</div>}
+          <div className={panelClass.terminal}>
+            <BottomPanel />
+          </div>
         </div>
 
-        {showChat && <aside className="w-[360px] shrink-0 border-l border-line">{chat}</aside>}
+        <aside className={panelClass.chat}>{chat}</aside>
       </div>
-      ) : (
-      /* Mobile: one panel at a time. Panels stay mounted so the terminal and chat survive tab switches. */
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="relative min-h-0 flex-1">
-          <div className={mobileTab === "files" ? "h-full" : "hidden"}>{explorer}</div>
-          <div className={mobileTab === "code" ? "h-full" : "hidden"}>{editor}</div>
-          <div className={mobileTab === "preview" ? "h-full" : "hidden"}>{mobileTab === "preview" && preview}</div>
-          <div className={mobileTab === "ai" ? "h-full" : "hidden"}>{chat}</div>
-          <div className={mobileTab === "terminal" ? "h-full" : "invisible absolute inset-0"}>{terminal}</div>
-        </div>
+
+      {!isDesktop && (
         <nav className="grid shrink-0 grid-cols-5 border-t border-line bg-panel">
           {MOBILE_TABS.map(({ key, label, icon: Icon }) => (
             <button
@@ -340,7 +352,6 @@ export default function ProjectPage() {
             </button>
           ))}
         </nav>
-      </div>
       )}
     </div>
   );
