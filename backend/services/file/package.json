@@ -1,0 +1,12 @@
+{
+  "name": "codenexus-file-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "File service: the project file and folder tree",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  }
+}
