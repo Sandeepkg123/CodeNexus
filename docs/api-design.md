@@ -434,6 +434,8 @@ for (const evt of events) {
 | server → client | `terminal:ready` | `{ cols, rows }` | The client calls `fit()`, emits `terminal:resize`, and focuses the terminal unless the user is typing somewhere else (the chat box or the editor). Only now does the status dot turn green. |
 | server → client | `terminal:data` | `string` (raw pty output, may contain ANSI codes) | `terminal.write(data)` |
 | client → server | `terminal:write` | `string` (keystrokes) | `pty.write(String(data))` |
+| client → server | `terminal:sync` | none | Re-run the same sync for this socket's session, using the `projectId` and user stored at init (never values from the client). One sync at a time per socket; requests during a sync fold into one more pass. Reply `terminal:synced`. The IDE sends it 400 ms after any file change (AI run, save, create, rename, delete), so a running shell sees the new files. **Change:** syncing only when the terminal starts would miss every later change. |
+| server → client | `terminal:synced` | `{ success }` | Nothing to show; the files on disk are up to date. |
 | client → server | `terminal:resize` | `{ cols, rows }` | Ignored unless finite; `cols` clamped to 20–500 (default 80), `rows` to 5–200 (default 30); then `pty.resize` |
 | built-in | `disconnect` | — | Kill the pty and delete the session |
 

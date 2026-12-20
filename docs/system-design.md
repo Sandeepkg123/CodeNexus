@@ -344,6 +344,9 @@ sequenceDiagram
         T-->>B: terminal:ready {cols, rows}
         B->>T: terminal:resize / terminal:write (keystrokes)
         T-->>B: terminal:data (output)
+        B->>T: terminal:sync (after any file change in the IDE)
+        T->>F: GET /tree/:projectId, then rewrite changed files
+        T-->>B: terminal:synced
     end
 ```
 
@@ -558,6 +561,7 @@ Every row compares an alternative (a simpler approach, or how an earlier version
 | 34 | Preview | `srcdoc` iframe | Sandboxed without `allow-same-origin`, plus an in-memory storage shim | Previewed code can't read the app's session or storage |
 | 35 | Dev watcher | `nodemon` | `node --watch` | Built into Node, one less dependency |
 | 36 | LLM provider | OpenRouter with one model (`deepseek/deepseek-chat`) | OmniRoute models first, then Groq, in one `FallbackChatModel`: each agent step goes to the next model when one fails, with cooldowns (§5.1). `maxRetries: 0`, a per-call timeout, `useResponsesApi: false`. OpenRouter is removed. | The user's choice (D1). One missing, rate-limited or unreachable model no longer fails a paid request. |
+| 37 | Terminal file sync | Files are written to disk only when the terminal starts | `terminal:sync` re-syncs the running shell after every file change in the IDE | Files the AI created after the shell started were missing, so `npm install` after an AI build failed |
 
 ## 13. Open decisions
 
