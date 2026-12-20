@@ -604,6 +604,6 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | `CREDITS_PENDING` | 502 | Paid, but adding the credits failed; safe to retry |
 | `AI_STEP_LIMIT` | SSE `error` | The agent hit `recursionLimit` |
 | `AI_FAILED` | SSE `error` | Any other failure during the run (the LLM or a service) |
-| `AI_NOT_CONFIGURED` | 503 | The AI service has no LLM key; returned before any credits are deducted |
+| `AI_NOT_CONFIGURED` | 503 | No usable LLM model chain (no provider with URL, key and models, or a bad `LLM_PROVIDER`; see §6.1); returned before any credits are deducted |
 | `PAYMENTS_NOT_CONFIGURED` | 503 | The payment service has no Razorpay keys |
 | `UPSTREAM_ERROR` | 502 | A dependent service or provider failed |
