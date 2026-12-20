@@ -1,0 +1,39 @@
+# Local development infrastructure.
+#   docker compose up -d          # Redis + MongoDB
+#   docker compose ps
+# Ports are bound to 127.0.0.1 only, so nothing is exposed on your LAN.
+# MongoDB here is a stand-in until the MongoDB Atlas URI is configured;
+# each service uses its own database on it (auth, project, file, payment).
+
+name: codenexus
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: codenexus-redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:7
+    container_name: codenexus-mongo
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  mongo-data:
