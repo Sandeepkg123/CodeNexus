@@ -2,12 +2,13 @@ import { useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
 import { motion } from "motion/react";
-import { ArrowLeft, Check, Coins, Loader2, Rocket, Users, Zap } from "lucide-react";
+import { ArrowLeft, Check, Coins, Crown, Loader2, Sparkles, Zap } from "lucide-react";
 import toast from "react-hot-toast";
 
 import { createPayment, verifyPayment } from "../features/payment.js";
 import { errorMessage } from "../utils/axios.js";
 import { setCredits } from "../redux/userSlice.js";
+import { useAuth } from "../hooks/useAuth.js";
 
 // Display copy only: the server decides price and credits from the plan name.
 const PLANS = [
@@ -24,7 +25,7 @@ const PLANS = [
     name: "Pro",
     price: "₹299",
     credits: 500,
-    icon: Rocket,
+    icon: Sparkles,
     popular: true,
     features: ["500 credits", "50 AI requests", "Everything in Free"],
   },
@@ -33,12 +34,18 @@ const PLANS = [
     name: "Team",
     price: "₹799",
     credits: 2000,
-    icon: Users,
+    icon: Crown,
     features: ["2000 credits", "200 AI requests", "Best value per credit"],
   },
 ];
 
-function openCheckout(options) {
+/**
+ * Opens Razorpay Checkout. Resolves with the handler response on success and
+ * rejects (cancelled) when the modal is closed. A failed attempt does NOT
+ * settle: Checkout keeps the modal open so the customer can retry (retry is
+ * enabled by default), and a later success still has to reach verify.
+ */
+function openCheckout(options, onAttemptFailed) {
   return new Promise((resolve, reject) => {
     if (!window.Razorpay) {
       reject(new Error("Razorpay checkout didn't load. Check your connection and try again."));
@@ -49,7 +56,7 @@ function openCheckout(options) {
       handler: resolve,
       modal: { ondismiss: () => reject(Object.assign(new Error("Payment cancelled"), { cancelled: true })) },
     });
-    checkout.on("payment.failed", (response) => reject(new Error(response?.error?.description || "Payment failed")));
+    checkout.on("payment.failed", (response) => onAttemptFailed?.(response?.error?.description || "Payment failed"));
     checkout.open();
   });
 }
@@ -58,9 +65,10 @@ export default function Plan() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const userData = useSelector((state) => state.user.userData);
+  const { refreshUser } = useAuth();
   const [buying, setBuying] = useState(null);
 
-  async function buy(plan) {
+  async function handlePayment(plan) {
     setBuying(plan.key);
     try {
       const { order, plan: serverPlan, keyId } = await createPayment(plan.key);
@@ -73,9 +81,10 @@ export default function Plan() {
         description: `${serverPlan.name} plan: ${serverPlan.credits} credits`,
         prefill: { name: userData?.name, email: userData?.email },
         theme: { color: "#8b5cf6" },
-      });
+      }, (reason) => toast.error(`${reason}. You can try again in the checkout window.`));
       const result = await verifyPayment(response);
       if (Number.isFinite(result.credits)) dispatch(setCredits(result.credits));
+      await refreshUser();
       toast.success(`Payment successful. ${serverPlan.credits} credits added!`);
     } catch (err) {
       if (!err.cancelled) toast.error(errorMessage(err, "Payment failed"));
@@ -149,7 +158,7 @@ export default function Plan() {
                   <div className="mt-6 rounded-lg border border-line px-4 py-2.5 text-center text-sm text-muted">Included</div>
                 ) : (
                   <button
-                    onClick={() => buy(plan)}
+                    onClick={() => handlePayment(plan)}
                     disabled={Boolean(buying)}
                     className={`mt-6 flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium transition disabled:opacity-60 ${
                       plan.popular ? "bg-brand text-white hover:opacity-90" : "bg-panel-2 text-white hover:bg-line"
