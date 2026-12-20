@@ -6,7 +6,7 @@ Guidance for Claude Code when working in this repository.
 
 **CodeNexus** is a browser code editor with an AI coding agent, similar to Cursor or Bolt. It is a MERN microservices app.
 
-**Status (2026-12-20):** design docs only. **No application code exists yet.** Build phase by phase, following `docs/implementation-plan.md`.
+**Status (2026-12-20):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real Firebase, OpenRouter and Razorpay testing is waiting for credentials. The per-phase progress table is in `docs/implementation-plan.md`.
 
 ## Read first
 
@@ -37,14 +37,23 @@ If code and the API or DB doc disagree, fix one of them in the same change. Don'
 
 Shared code lives in `backend/shared/` (`redis.js`, `db.js`, `internal.js`). Dockerfiles build from the `backend/` context.
 
-## Commands (planned; update this file once they exist)
+## Commands
 
 ```bash
-docker compose up -d redis                       # local Redis
-cd backend/<gateway|services/x> && npm run dev   # each service (nodemon)
-cd frontend && npm run dev                       # :5173
-docker build --platform linux/amd64 -t <name> -f services/<svc>/Dockerfile .   # run from backend/
+docker compose up -d                          # Redis + MongoDB (local stand-in for Atlas), bound to 127.0.0.1
+cd backend && npm run install:all             # shared deps + every service's own deps
+cd backend && npm run dev                     # all 7 services (node --watch) via concurrently
+cd backend && npm run dev:<gateway|auth|project|file|ai|terminal|payment>   # one service
+cd frontend && npm install && npm run dev     # :5173
+cd frontend && npm run build                  # production build into frontend/dist
+docker compose --profile full up -d --build   # all services in containers; secrets from the root .env
+cd backend && docker build --platform linux/amd64 -t <name> -f services/<svc>/Dockerfile .   # gateway: -f gateway/Dockerfile
 ```
+
+Each service reads its own `.env` (copy from `.env.example`). Running **without credentials**:
+- AI: `LLM_PROVIDER=mock` in `services/ai/.env` gives a scripted model (development only).
+- Login: set `FIREBASE_AUTH_EMULATOR_HOST` and `FIREBASE_PROJECT_ID` in `services/auth/.env`, and `VITE_FIREBASE_AUTH_EMULATOR_URL` in `frontend/.env`. Development only; auth refuses the emulator when `NODE_ENV=production`.
+- Payments return `503 PAYMENTS_NOT_CONFIGURED` until the Razorpay keys are set.
 
 ## Conventions
 
@@ -85,6 +94,9 @@ docker build --platform linux/amd64 -t <name> -f services/<svc>/Dockerfile .   #
   - Names come from api-design §10.
   - Every service has a committed `.env.example`. Real `.env` files are never committed.
 - **Frontend API calls:** use the axios instance in `src/utils/axios.js` (`withCredentials: true`). SSE is the only exception.
+- **Dependencies:** shared ones (express, mongoose, ioredis, axios, dotenv…) live only in `backend/package.json`. Never add mongoose to a single service: a second copy breaks the models.
+- **Binding:** services call `listenHost()` (`shared/http.js`): `127.0.0.1` in development, `0.0.0.0` in production, `HOST` overrides. Containers set `HOST=0.0.0.0`.
+- **IDE panels** (`pages/ProjectPage.jsx`): hide panels with CSS, never unmount them. Unmounting the chat aborts a paid AI request, and unmounting the terminal kills the shell.
 
 ## Gotchas (known pitfalls; don't introduce them)
 
@@ -103,6 +115,11 @@ docker build --platform linux/amd64 -t <name> -f services/<svc>/Dockerfile .   #
 - SPA fallback: with two distributions, map **403** and 404 to `/index.html` on the frontend distribution. With a single distribution, use a CloudFront Function instead. Custom error responses apply distribution-wide and would turn API 404s into `index.html`.
 - The gateway's ECS task needs `REDIS_URL` too.
 - React preview (`npm run dev` on `localhost:5174`) works **only locally**.
+- Found while building:
+  - express-http-proxy behind Node's default keep-alive agent made every second proxied request a bare 400. The gateway uses `agent: false`.
+  - The gateway also drops `Expect: 100-continue`, which broke proxied uploads.
+  - Keep the preview iframe sandboxed **without** `allow-same-origin`. Storage works through the injected in-memory shim.
+  - Docker images use `CMD ["node", "index.js"]`, not `npm start`, so SIGTERM reaches Node.
 
 The full list is in `docs/system-design.md` §12.
 
