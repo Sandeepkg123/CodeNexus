@@ -61,6 +61,28 @@ function openCheckout(options, onAttemptFailed) {
   });
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Verify the payment, retrying when the money was taken but the credits
+ * weren't added yet (502 CREDITS_PENDING) or the network failed. Verify is
+ * idempotent on the server, and 409 means an earlier attempt already
+ * credited the payment, so both are safe.
+ */
+async function verifyWithRetry(response, attempts = 4) {
+  for (let i = 0; ; i++) {
+    try {
+      return await verifyPayment(response);
+    } catch (err) {
+      const status = err.response?.status;
+      if (status === 409 && err.response?.data?.code === "PAYMENT_ALREADY_VERIFIED") return { alreadyVerified: true };
+      const retryable = !err.response || status === 502 || status === 503;
+      if (!retryable || i >= attempts - 1) throw err;
+      await sleep(1000 * 2 ** i); // 1s, 2s, 4s
+    }
+  }
+}
+
 export default function Plan() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
@@ -82,7 +104,20 @@ export default function Plan() {
         prefill: { name: userData?.name, email: userData?.email },
         theme: { color: "#8b5cf6" },
       }, (reason) => toast.error(`${reason}. You can try again in the checkout window.`));
-      const result = await verifyPayment(response);
+      let result;
+      try {
+        result = await verifyWithRetry(response);
+      } catch (err) {
+        if (err.response?.data?.code === "CREDITS_PENDING" || !err.response) {
+          // The money was taken; the server keeps the payment as paid and can apply the credits later.
+          toast.error(
+            `Payment received, but adding credits is delayed. Please refresh in a minute. Order: ${response.razorpay_order_id}`,
+            { duration: 15000 }
+          );
+          return;
+        }
+        throw err;
+      }
       if (Number.isFinite(result.credits)) dispatch(setCredits(result.credits));
       await refreshUser();
       toast.success(`Payment successful. ${serverPlan.credits} credits added!`);
