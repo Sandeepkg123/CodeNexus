@@ -5,10 +5,11 @@ import { ArrowLeft, Bot, Code2, Coins, Columns2, Eye, Files, PanelBottom, PanelL
 import toast from "react-hot-toast";
 
 import FileExplorer from "../components/FileExplorer.jsx";
-import EditorArea from "../components/EditorArea.jsx";
+import EditorTabs from "../components/EditorTabs.jsx";
+import CodeEditor from "../components/CodeEditor.jsx";
 import Preview from "../components/Preview.jsx";
 import AIChat from "../components/AIChat.jsx";
-import Terminal from "../components/Terminal.jsx";
+import BottomPanel from "../components/BottomPanel.jsx";
 import FullScreenLoader from "../components/FullScreenLoader.jsx";
 import { getProject } from "../features/project.js";
 import { createFile, createFolder, createRootFolder, deleteFile, getFile, getTree, updateFile } from "../features/file.js";
@@ -252,11 +253,16 @@ export default function ProjectPage() {
     />
   );
   const editor = (
-    <EditorArea tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onChange={changeTab} onSave={saveTab} />
+    <div className="flex h-full flex-col bg-canvas">
+      {tabs.length > 0 && <EditorTabs tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onSave={saveTab} />}
+      <div className="min-h-0 flex-1">
+        <CodeEditor tab={tabs.find((t) => t.id === activeId)} onChange={changeTab} onSave={saveTab} />
+      </div>
+    </div>
   );
   const preview = <Preview tree={tree} overrides={overrides} />;
   const chat = <AIChat projectId={projectId} onFilesChanged={handleAiFilesChanged} />;
-  const terminal = <Terminal projectId={projectId} />;
+  const terminal = <BottomPanel />;
 
   return (
     <div className="flex h-full flex-col">
