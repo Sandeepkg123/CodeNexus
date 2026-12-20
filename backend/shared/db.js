@@ -10,6 +10,9 @@ export async function connectDB(uri = process.env.MONGODB_URI) {
   }
   mongoose.set("strictQuery", true);
   await mongoose.connect(uri, { maxPoolSize: 10 });
+  // Wait for each model's indexes. Unique indexes (e.g. sibling file names)
+  // must exist before the first request, or duplicates could slip in.
+  await Promise.all(Object.values(mongoose.models).map((model) => model.init()));
   const { host, name } = mongoose.connection;
   console.log(`[mongo] connected to ${host}/${name}`);
   return mongoose.connection;
