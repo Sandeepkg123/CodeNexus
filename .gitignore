@@ -29,3 +29,6 @@ Thumbs.db
 
 # Local terminal workspaces (if WORKSPACE_ROOT points inside the repo)
 .workspaces/
+
+# Local browser-test artifacts (screenshots, console logs)
+.playwright-mcp/
