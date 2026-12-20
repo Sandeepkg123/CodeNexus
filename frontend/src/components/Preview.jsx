@@ -1,0 +1,67 @@
+import { useMemo, useState } from "react";
+import { Eye, Maximize2, Minimize2, RefreshCw, SquareTerminal } from "lucide-react";
+import { buildPreview, isBundledProject } from "../utils/preview.js";
+
+/** iframe preview of index.html with its CSS/JS inlined. Unsaved editor changes are included. */
+export default function Preview({ tree, overrides }) {
+  const [reloadKey, setReloadKey] = useState(0);
+  const [fullscreen, setFullscreen] = useState(false);
+  const result = useMemo(() => buildPreview(tree, overrides), [tree, overrides]);
+  const bundled = result.files && isBundledProject(result.files);
+
+  let body;
+  if (bundled) {
+    body = (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted">
+        <SquareTerminal className="h-10 w-10 text-accent opacity-80" />
+        <p className="max-w-sm">
+          This is a React + Vite project, which needs a dev server. In the terminal, run{" "}
+          <code className="rounded bg-panel-2 px-1.5 py-0.5 text-slate-200">npm install && npm run dev</code> and open the
+          URL it prints (for example <code className="rounded bg-panel-2 px-1.5 py-0.5 text-slate-200">localhost:5174</code>
+          ). This works when the app runs on your own machine.
+        </p>
+      </div>
+    );
+  } else if (result.error) {
+    body = (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted">
+        <Eye className="h-10 w-10 opacity-40" />
+        <p>Add an index.html to preview your project.</p>
+      </div>
+    );
+  } else {
+    body = (
+      <iframe
+        key={reloadKey}
+        title="Preview"
+        srcDoc={result.html}
+        // No allow-same-origin: previewed code can't read the app's cookies or storage.
+        sandbox="allow-scripts allow-modals allow-forms allow-popups"
+        className="h-full w-full bg-white"
+      />
+    );
+  }
+
+  return (
+    <div className={fullscreen ? "fixed inset-0 z-50 flex flex-col bg-canvas" : "flex h-full flex-col bg-canvas"}>
+      <div className="flex items-center justify-between border-b border-line bg-panel px-3 py-1.5">
+        <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted">
+          <Eye className="h-4 w-4" /> Preview
+        </span>
+        <div className="flex items-center gap-0.5">
+          <button onClick={() => setReloadKey((k) => k + 1)} title="Reload" className="rounded p-1.5 text-muted hover:bg-panel-2 hover:text-white">
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={() => setFullscreen((f) => !f)}
+            title={fullscreen ? "Exit full screen" : "Full screen"}
+            className="rounded p-1.5 text-muted hover:bg-panel-2 hover:text-white"
+          >
+            {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </div>
+      <div className="min-h-0 flex-1">{body}</div>
+    </div>
+  );
+}
