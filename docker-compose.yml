@@ -12,6 +12,7 @@
 # Without credentials, login returns 503, the AI returns AI_NOT_CONFIGURED and
 # payments return PAYMENTS_NOT_CONFIGURED. For a credential-free run with the
 # mock LLM use: CODENEXUS_NODE_ENV=development LLM_PROVIDER=mock.
+# The AI tries OMNIROUTE_MODELS first, then GROQ_MODELS (see services/ai/utils/llm.js).
 
 name: codenexus
 
@@ -113,9 +114,14 @@ services:
     environment:
       <<: *common-env
       PORT: "8004"
-      LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-deepseek/deepseek-chat}
+      LLM_PROVIDER: ${LLM_PROVIDER:-omniroute,groq}
+      OMNIROUTE_BASE_URL: ${OMNIROUTE_BASE_URL:-}
+      OMNIROUTE_API_KEY: ${OMNIROUTE_API_KEY:-}
+      OMNIROUTE_MODELS: ${OMNIROUTE_MODELS:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODELS: ${GROQ_MODELS:-openai/gpt-oss-120b,qwen/qwen3.8-27b}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      LLM_TIMEOUT_MS: ${LLM_TIMEOUT_MS:-120000}
       FILE_SERVICE_URL: http://file:8003
       AUTH_SERVICE_URL: http://auth:8001
       PROJECT_SERVICE_URL: http://project:8002
