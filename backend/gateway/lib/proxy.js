@@ -7,16 +7,30 @@ function onProxyError(target) {
   return (err, res, next) => {
     console.error(`[gateway] proxy to ${target} failed: ${err.code || err.message}`);
     if (res.headersSent) return res.end();
+    if (err.type === "entity.too.large" || err.status === 413) {
+      return res.status(413).json({ message: "Request body too large" });
+    }
     res.status(502).json({ message: "Service unavailable", code: "UPSTREAM_ERROR" });
   };
 }
 
-/** Plain proxy, used for public routes (auth, terminal health). */
-export function proxyTo(target, options = {}) {
+/**
+ * Plain proxy, used for public routes (auth, terminal health).
+ * `decorate(headers, srcReq)` can add headers to the upstream request.
+ */
+export function proxyTo(target, { decorate, ...options } = {}) {
   return proxy(target, {
     limit: "256kb",
     proxyErrorHandler: onProxyError(target),
     ...options,
+    proxyReqOptDecorator(proxyReqOpts, srcReq) {
+      // The gateway has already read the whole body. Forwarding "Expect: 100-continue"
+      // (curl sends it for bodies over 1 MB) makes the upstream send an interim
+      // 100 response, which breaks express-http-proxy with ERR_HTTP_HEADERS_SENT.
+      delete proxyReqOpts.headers.expect;
+      if (decorate) decorate(proxyReqOpts.headers, srcReq);
+      return proxyReqOpts;
+    },
   });
 }
 
@@ -27,9 +41,8 @@ export function proxyTo(target, options = {}) {
 export function proxyWithHeader(target, options = {}) {
   return proxyTo(target, {
     ...options,
-    proxyReqOptDecorator(proxyReqOpts, srcReq) {
-      proxyReqOpts.headers["x-user-id"] = String(srcReq.user._id);
-      return proxyReqOpts;
+    decorate(headers, srcReq) {
+      headers["x-user-id"] = String(srcReq.user._id);
     },
   });
 }
