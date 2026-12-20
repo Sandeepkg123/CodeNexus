@@ -1,0 +1,16 @@
+{
+  "name": "codenexus-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Public API gateway: session auth, proxying and WebSocket upgrades",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "express-http-proxy": "^2.1.2",
+    "http-proxy": "^1.18.1"
+  }
+}
