@@ -1,10 +1,28 @@
 # Implementation Plan — CodeNexus
 
-> **Status:** plan v1, 2026-12-20. Nothing is built yet.
+> **Status (2026-12-20):** Phases 0–10 are implemented on `main`. Phase 11 (AWS) and Phase 12 (sandbox) haven't started. See **Progress** below.
 > How to use this plan:
 > - Work **one phase at a time**. Every phase ends with a **Check**, a set of commands or clicks that must pass before the next phase starts.
 > - **Change** marks a deliberate design choice. The full list is in [system-design.md §12](system-design.md#12-design-decisions).
 > - The contracts are in [api-design.md](api-design.md) and the schemas in [database-design.md](database-design.md).
+
+## Progress
+
+| Phase | State | Verified locally | Still needs |
+|---|---|---|---|
+| 0 Scaffold | Done | `docker compose up -d`, `npm run dev` | — |
+| 1 Gateway | Done | header stripping, `/internal` 404 (encoded and uppercase too), 502, unbuffered SSE, WebSocket auth | — |
+| 2 Auth | Done | with a fake Firebase Auth emulator: login, cookie flags, multi-device sessions, logout | a real Google login (`FIREBASE_SERVICE_ACCOUNT`, `VITE_FIREBASE_*`) |
+| 3 Project + dashboard | Done | CRUD, ownership 404s, cache TTLs; browser: dashboard, star, delete, search | — |
+| 4 File + IDE | Done | tree, duplicates, cascade delete, 413s; browser: explorer, tabs, save, Ctrl+S, preview | — |
+| 5 AI | Done | with `LLM_PROVIDER=mock`: full event stream, refunds, 402/404/503, heartbeat, client abort | the real model (`OPENROUTER_API_KEY`) and [prompts/test-prompts.md](prompts/test-prompts.md) |
+| 6 Terminal | Done | auth on upgrade, ownership, env allowlist, resize, limits, sync; browser and container | — |
+| 7 Credits | Done | idempotent deduct and add, concurrency, session merge with `KEEPTTL` | — |
+| 8 Payment + Plan | Done | signature, idempotency, `CREDITS_PENDING` retry, concurrency (no Razorpay calls) | a real checkout with Razorpay test keys |
+| 9 Responsive | Done | no horizontal scroll at 360, 768 and 1280 px; drawer; mobile IDE tabs | — |
+| 10 Docker | Done | all seven images build, run as `node`, contain no `.env`; `--profile full` end to end | — |
+| 11 AWS | Not started | — | AWS account and credentials |
+| 12 Hardening | Not started | — | — |
 
 ---
 
@@ -22,7 +40,7 @@
 - [ ] `git init`, and a `.gitignore` covering `node_modules/`, `.env`, `.env.*` (except `.env.example`), `dist/`, `serviceAccountKey*.json` and `*.pem`.
 - [ ] Create the folders from [system-design.md §3](system-design.md#3-repository-layout-target): `backend/{gateway,shared,services/{auth,project,file,ai,terminal,payment}}` and `frontend/`.
 - [ ] `backend/package.json` with `"type": "module"` and the shared deps `ioredis mongoose dotenv`.
-- [ ] Each service: `npm init -y`, `"type": "module"`, `"scripts": { "start": "node index.js", "dev": "nodemon index.js" }`, plus `express cors cookie-parser morgan dotenv` and `nodemon` as a dev dependency.
+- [ ] Each service: `npm init -y`, `"type": "module"`, `"scripts": { "start": "node index.js", "dev": "nodemon index.js" }`, plus `express cors cookie-parser morgan dotenv` and `nodemon` as a dev dependency. **Implemented as:** `"dev": "node --watch index.js"` (no nodemon), with the shared deps installed once in `backend/package.json`.
 - [ ] `docker-compose.yml` with `redis:7-alpine` on 6379.
 - [ ] `backend/shared/redis.js` and `backend/shared/db.js`.
 - [ ] `backend/shared/internal.js` (**Change**):
@@ -342,10 +360,10 @@
   WORKDIR /app/services/ai
   ENV NODE_ENV=production
   USER node
-  CMD ["npm", "start"]
+  CMD ["node", "index.js"]   # not npm start: SIGTERM must reach Node
   ```
   The gateway's version uses `gateway/` paths. **Change:** pinned base image, `npm ci`, a non-root user and `.dockerignore`.
-- [ ] Optional: a `docker-compose.yml` profile `full` that runs all seven services and Redis for a local end-to-end test.
+- [ ] Optional: a `docker-compose.yml` profile `full` that runs all seven services and Redis for a local end-to-end test. **Implemented:** secrets come from a gitignored root `.env` (see `.env.example`); only the gateway is published.
 
 **Check**
 - `docker build --platform linux/amd64 -t ai-service -f services/ai/Dockerfile .` succeeds for all seven.
