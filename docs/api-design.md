@@ -1,0 +1,584 @@
+# API Design — CodeNexus
+
+> **Status:** design spec, 2026-12-20. No code exists yet.
+> This file is the **source of truth** for routes, request and response shapes, SSE events, Socket.IO events, service-to-service calls and environment variables. The other docs link here instead of repeating these tables. If code and this file disagree, fix one of them in the same change.
+
+Related: [system-design.md](system-design.md) · [database-design.md](database-design.md) · [PRD.md](PRD.md) · [implementation-plan.md](implementation-plan.md)
+
+**Legend**
+- **Change**: a deliberate choice that differs from the simplest approach, and why. The full list is in [system-design.md §12](system-design.md#12-design-decisions).
+
+---
+
+## 1. Conventions
+
+### 1.1 Base URLs
+
+| Environment | Browser talks to | Notes |
+|---|---|---|
+| Local dev | `http://localhost:8000` (gateway) | Frontend runs at `http://localhost:5173`. |
+| AWS, recommended | `https://<dist>.cloudfront.net` (same origin as the frontend) | One CloudFront distribution. `/api/*` and `/socket.io/*` go to the ALB and then the gateway; everything else goes to S3. The SPA fallback is a CloudFront Function, not custom error responses, so API 404s stay JSON 404s. |
+| AWS, two distributions | a second CloudFront URL just for the backend | Two distributions. Cookies must then be `SameSite=None; Secure`. |
+
+The browser never calls a service directly. Only the gateway is public.
+
+### 1.2 Authentication
+
+1. The frontend signs in with Google through Firebase (`signInWithPopup`) and gets an ID token.
+2. `POST /api/auth/login { token }`. The auth service verifies the token, then creates a server session in Redis and sets the cookie `session=<uuid>`.
+3. The gateway's `protect` middleware reads `req.cookies.session`, loads `session:<id>` from Redis and sets `req.user`.
+   - No cookie → `401 { "message": "Unauthorized" }`
+   - Cookie present but no Redis entry → `401 { "message": "Session not found" }`
+4. For protected routes the gateway forwards the identity as the header `x-user-id: <user._id>`.
+   - Services trust this header, and nothing else, for identity.
+   - **Change:** before proxying any request, the gateway deletes client-sent `x-user-id` and `x-internal-key` headers.
+5. The browser must send credentials on every call:
+   - axios: `withCredentials: true`
+   - `fetch`: `credentials: "include"` (`true` throws)
+   - socket.io: `withCredentials: true`
+
+Cookie options. Express spells them `httpOnly`, `secure`, `sameSite` (camelCase). A lowercase `samesite` is silently ignored and causes a login loop after deployment.
+
+| Option | Local dev | Prod, one distribution (recommended) | Prod, two distributions |
+|---|---|---|---|
+| `httpOnly` | true | true | true |
+| `secure` | false | true | true |
+| `sameSite` | `"strict"` | `"lax"` | `"none"` |
+| `maxAge` | 7 days (604 800 000 ms) | same | same |
+| `path` | `/` | `/` | `/` |
+
+`res.clearCookie("session", sameOptions)` must pass the same options, or the browser keeps the cookie.
+
+### 1.3 Service-to-service calls
+
+- Services call each other **directly** using a base-URL env var: `http://localhost:800x` locally, `http://<name>:800x` on AWS through ECS Service Connect. They never go through the gateway.
+- A call made on behalf of a user sends `x-user-id`.
+- **Change:** privileged endpoints (credits) live under `/internal/*` and need the header `x-internal-key: <INTERNAL_API_KEY>`.
+  - The gateway answers `404` to any public path that contains `/internal`.
+  - A public `/user/add-credits` route would be reachable by anyone at `/api/auth/user/add-credits`.
+
+### 1.4 Formats and status codes
+
+- **Bodies:** JSON with `Content-Type: application/json`.
+- **IDs:** MongoDB ObjectId strings.
+- **Dates:** ISO-8601 strings (Mongoose `createdAt` and `updatedAt`).
+- **Success:** the resource itself (a document or an array), or `{ "message": "..." }` for actions.
+- **Error:** `{ "message": "<human readable>", "code": "<OPTIONAL_CODE>" }`. Codes are listed in §11.
+
+| Status | Meaning |
+|---|---|
+| 200 / 201 | OK / created |
+| 400 | Validation failed |
+| 401 | Not signed in, session expired, or bad internal key |
+| 402 | Insufficient credits. **Change:** the chat must stop here, never carry on silently. |
+| 404 | Not found, or not owned by the caller (we never reveal that a resource exists) |
+| 409 | Conflict: duplicate name, or payment already verified |
+| 413 | Body too large |
+| 500 | Server error |
+| 502 | An upstream service or provider failed |
+
+### 1.5 Ownership rule (requirement)
+
+- Every query that touches user data filters by `owner` / `userId` taken from `x-user-id`.
+- A resource that exists but belongs to someone else returns `404`.
+- Invalid ObjectIds return `404`, not a 500 `CastError`.
+- Every controller must follow this rule.
+
+### 1.6 Body size
+
+- The gateway does **not** use `express.json()`. `express-http-proxy` reads the body itself, and its `limit` option defaults to `1mb`. Set `limit: "2mb"` on the `/api/file` proxy.
+- In the services, `express.json()` accepts only 100 kB by default. Use `express.json({ limit: "2mb" })` in the file service and `"256kb"` in the others.
+- Larger bodies get `413`.
+
+---
+
+## 2. Gateway (`backend/gateway`, port 8000)
+
+### 2.1 Routing table
+
+| Public path | Env var | Local target | AWS target | `protect` | How it's proxied |
+|---|---|---|---|---|---|
+| `GET /` | — | — | — | no | Answered by the gateway: `"Hello from gateway"`. Also the ALB health check. With a single CloudFront distribution, `/` goes to S3, so smoke-test the gateway through `/api/auth/health` instead. |
+| `GET /api/me` | — | — | — | yes | Answered by the gateway (§2.2) |
+| `/api/auth/*` | `AUTH_SERVICE` | `http://localhost:8001` | `http://auth:8001` | no | `express-http-proxy` |
+| `/api/project/*` | `PROJECT_SERVICE` | `http://localhost:8002` | `http://project:8002` | yes | `proxyWithHeader` (adds `x-user-id`) |
+| `/api/file/*` | `FILE_SERVICE` | `http://localhost:8003` | `http://file:8003` | yes | `proxyWithHeader` |
+| `/api/ai/*` | `AI_SERVICE` | `http://localhost:8004` | `http://ai:8004` | yes | `proxyWithHeader`. Must stream (SSE): no `userResDecorator`, no compression. |
+| `/api/payment/*` | `PAYMENT_SERVICE` | `http://localhost:8006` | `http://payment:8006` | yes | `proxyWithHeader` |
+| `/api/terminal/*` | `TERMINAL_SERVICE` | `http://localhost:8005` | `http://terminal:8005` | no | `express-http-proxy` (only `/health` exists) |
+| `/socket.io/*` (WebSocket upgrade) | `TERMINAL_SERVICE` | `http://localhost:8005` | `http://terminal:8005` | session checked at upgrade (**Change**) | `http-proxy` with `ws: true`, through `server.on("upgrade")` |
+| any path containing `/internal` | — | — | — | — | `404` (**Change**) |
+
+Notes
+- Express mounts strip the prefix: `/api/project/starred` arrives at the project service as `/starred`. Every service mounts its router at `/`.
+- The gateway runs on `http.createServer(app)` so that it can handle `upgrade` events. It listens on `0.0.0.0:${PORT}`.
+- **Socket upgrade:**
+  - The client forces `transports: ["websocket"]`, so only the upgrade path is needed. HTTP long-polling is not supported.
+  - The upgrade handler checks `req.url.startsWith("/socket.io/")`; `req.url` is not stripped there.
+  - **Change:** it reads the `session` cookie and loads the Redis session. If there is none, it answers `HTTP/1.1 401` and destroys the socket. Otherwise it sets `req.headers["x-user-id"]` and calls `socketProxy.ws(req, socket, head)`.
+- CORS: `cors({ origin: FRONTEND_URL, credentials: true })`. With the single-distribution setup, production is same-origin and CORS is not involved.
+
+### 2.2 Gateway endpoints
+
+#### `GET /api/me` (protected)
+Returns the session user from Redis.
+
+```json
+200 { "_id": "665f…", "name": "Asha", "email": "asha@example.com", "avatar": "https://…", "credits": 90 }
+```
+
+`SessionUser` = `{ _id, name, email, avatar, credits }`. Defined in [database-design.md §3](database-design.md#3-redis).
+
+---
+
+## 3. Auth service (`services/auth`, port 8001)
+
+Router mounted at `/`. Public through `/api/auth`, except `/internal/*`.
+
+| Method | Public path | Internal path | Auth |
+|---|---|---|---|
+| GET | `/api/auth` | `/` | none (smoke test: `"Hello from auth service"`) |
+| POST | `/api/auth/login` | `/login` | none |
+| GET | `/api/auth/logout` | `/logout` | cookie (optional) |
+| POST | — (blocked) | `/internal/credits/deduct` | `x-internal-key` |
+| POST | — (blocked) | `/internal/credits/add` | `x-internal-key` |
+| GET | `/api/auth/health` | `/health` | none |
+
+### 3.1 `POST /api/auth/login`
+
+Request: `{ "token": "<Firebase ID token>" }`
+
+Steps
+1. `await getAuth(app).verifyIdToken(token)`. The `await` is required.
+2. `User.findOne({ firebaseUid: decoded.uid })`. If there is none, create one with `name`, `email`, `avatar: decoded.picture`. `credits` defaults to 100.
+   - **Change (P0):** also write a `signup` credit-ledger entry.
+3. `sessionId = crypto.randomUUID()`.
+4. `SET session:<sessionId> <SessionUser JSON> EX 604800`.
+5. **Change:** `SADD userSessions:<userId> <sessionId>` and `EXPIRE userSessions:<userId> 604800`.
+   - A single string per user, `userSession:<userId>`, would refresh only the newest login's cached credits.
+6. Set the `session` cookie (§1.2).
+
+Responses
+- `200 { "message": "Login successful", "user": SessionUser }`
+- `400 { message: "Token is required" }`
+- `401 { message: "Invalid or expired token" }`
+- `500`
+
+### 3.2 `GET /api/auth/logout`
+
+`DEL session:<id>`, then `SREM userSessions:<userId> <id>`, then `clearCookie`. It is idempotent: it answers `200 { "message": "Logged out" }` even when there is no session. (GET is kept for now; POST would be stricter.)
+
+### 3.3 `POST /internal/credits/deduct`
+
+Headers: `x-internal-key`. Body: `{ "userId": "…", "amount": 10, "referenceId": "<chat request uuid>" }`
+
+The update is atomic:
+```js
+User.findOneAndUpdate(
+  { _id: userId, credits: { $gte: amount } },
+  { $inc: { credits: -amount } },
+  { new: true }
+).select("credits")
+```
+
+- `200 { "credits": 80 }`
+- `402 { message: "Insufficient credits", code: "INSUFFICIENT_CREDITS" }`
+- `400` if `amount` is not a positive integer or `userId` is invalid
+- `401` for a bad key
+
+Side effects
+- **Change (P0):** write a ledger entry `{ delta: -amount, reason: "ai_request", referenceId }`.
+- Refresh the credits in **every** session listed in `userSessions:<userId>`: `GET`, parse, set `credits`, then `SET … KEEPTTL`. Remove ids whose session key is gone.
+- **Change:** rebuilding the session JSON from a document selected with only `credits` would wipe `name`, `email` and `avatar`, and reset the TTL.
+
+### 3.4 `POST /internal/credits/add`
+
+Body: `{ "userId": "…", "credits": 500, "reason": "payment" | "refund", "referenceId": "<payment _id | chat request uuid>" }`
+
+- **Idempotent on `referenceId`** (**Change**, through the ledger's unique index). A repeat call returns the current balance without adding again.
+- `$inc: { credits: +credits }`. `user.credits = user.credits + credits; save()` could lose updates when requests race.
+- Refreshes sessions exactly as in §3.3.
+- `200 { "credits": 590 }`
+- `404 { message: "User not found" }`
+- `400` / `401`
+
+---
+
+## 4. Project service (`services/project`, port 8002)
+
+All routes use `x-user-id` as `owner`. `Project` is defined in [database-design.md §2.3](database-design.md#23-project-project-db--projects).
+
+| Method | Public path | Body | Success | Notes |
+|---|---|---|---|---|
+| POST | `/api/project` | `{ name, description? }` | `201 Project` | Clears both list caches. The frontend then calls `create-root-folder`. |
+| GET | `/api/project` | — | `200 Project[]` (newest `updatedAt` first) | Cached as `projects:<userId>`. No projects → `[]` (never `null`). |
+| GET | `/api/project/starred` | — | `200 Project[]` | Cached as `starredProjects:<userId>`. Must be declared before `/:id`. |
+| GET | `/api/project/:id` | — | `200 Project` | Sets `lastOpenedAt = now`. **Change:** also clears the list caches, because `updatedAt` changes. |
+| PATCH | `/api/project/:id` | — | `200 Project` | Toggles `starred`. **Change:** clears **both** caches (clearing one would leave the other stale). |
+| DELETE | `/api/project/:id` | — | `200 { message: "Project deleted" }` | Clears both caches. **Change (P1):** then calls the file service `DELETE /project/:projectId` with `x-user-id`. |
+| GET | `/api/project/health` | — | `200 { success: true, service: "project" }` | |
+
+Validation
+- `name`: trimmed, 1–80 characters, required. It must not be `.` or `..` and must not contain `/` or `\`. The project name becomes the root folder's name, which follows the file name rules in §5; otherwise `400 { code: "INVALID_NAME" }`.
+- Route order: declare `/health` and `/starred` before `/:id`, or `/:id` captures them.
+- `description`: up to 300 characters.
+
+Example
+```http
+POST /api/project
+{ "name": "Digital Clock", "description": "HTML/CSS/JS clock" }
+
+201 { "_id": "6660…", "owner": "665f…", "name": "Digital Clock", "description": "HTML/CSS/JS clock",
+      "starred": false, "lastOpenedAt": "2026-12-20T10:00:00.000Z",
+      "createdAt": "…", "updatedAt": "…" }
+```
+
+Cache reads `JSON.parse` the cached value before sending it, never the raw string.
+
+---
+
+## 5. File service (`services/file`, port 8003)
+
+All queries are scoped by `owner = x-user-id` and `isDeleted: false`. `File` and `TreeNode` are defined in [database-design.md §2.4](database-design.md#24-file-file-db--files).
+
+| Method | Public path | Body | Success |
+|---|---|---|---|
+| POST | `/api/file/create-root-folder` | `{ projectId, name }` | `200 File` if a root already exists, otherwise `201 File` |
+| POST | `/api/file/create-folder` | `{ projectId, parentId, name }` | `201 File` (`type: "folder"`) |
+| POST | `/api/file/create-file` | `{ projectId, parentId, name, content?, language? }` | `201 File` |
+| POST | `/api/file/update/:id` | `{ name?, content? }` | `200 File` |
+| DELETE | `/api/file/:id` | — | `200 { message: "Deleted", count }`. Soft delete. **Change:** includes all descendants. |
+| GET | `/api/file/:id` | — | `200 File` |
+| GET | `/api/file/tree/:projectId` | — | `200 TreeNode[]`, normally `[rootFolder]` with nested `children` |
+| DELETE | `/api/file/project/:projectId` | — | `200 { message, count }`. **Change (P1):** soft-deletes a whole project's files. |
+| GET | `/api/file/health` | — | `200 { success: true, service: "file" }` |
+
+Rules
+- **Route order:** declare `/health`, `/tree/:projectId` and `/project/:projectId` before `/:id`.
+- **Root folder:**
+  - It has `parentId: null`, and its name is the project name.
+  - Each project has exactly one; `create-root-folder` returns the existing one instead of making a duplicate.
+- **parentId:** must be a non-deleted **folder** in the same project, owned by the same user. Otherwise `400 { code: "INVALID_PARENT" }`.
+- **Names:**
+  - Trimmed and 1–255 characters.
+  - Must not be `.` or `..`, and must not contain `/` or `\`. Otherwise `400 { code: "INVALID_NAME" }`.
+  - Unique among non-deleted siblings. Otherwise `409 { code: "DUPLICATE_NAME" }`.
+  - The terminal service applies the same name check before writing to disk.
+- **Extension:**
+  - It is the text after the last `.` when the name has a dot that is not its first character. Otherwise it is `""`.
+  - **Change:** not `name.split(".").pop()`, which turns `Dockerfile` into extension `"Dockerfile"`.
+- **Language:**
+  - It comes from the body when given. Otherwise it comes from the extension map in [database-design.md §2.4](database-design.md#24-file-file-db--files), falling back to `"plaintext"`.
+  - Monaco uses this value.
+- **Size:** `size = Buffer.byteLength(content, "utf8")`, recomputed on every content update.
+- **Tree:**
+  - Built from a single query.
+  - Within each folder: folders first, then names in case-insensitive ascending order.
+  - Map keys use `String(id)`. A `toString` without parentheses would break the lookup.
+- **Rename:** the extension and language are recomputed when `name` changes.
+
+---
+
+## 6. AI service (`services/ai`, port 8004)
+
+### 6.1 `POST /api/ai/chat` (Server-Sent Events)
+
+Request
+```http
+POST /api/ai/chat
+Content-Type: application/json
+Accept: text/event-stream
+
+{
+  "projectId": "6660…",
+  "message": "Build a digital clock using HTML, CSS and JS",
+  "history": [
+    { "role": "user", "content": "…" },
+    { "role": "assistant", "content": "…" }
+  ]
+}
+```
+
+- `history` is optional and **excludes** the current `message`; the server appends that itself.
+- The server keeps the last 6 entries whose `role` is `user` or `assistant` and whose `content` is non-empty. Other entries are dropped, including the client's local `role: "tool"` badges.
+- `message` is trimmed, 1–4000 characters.
+
+Checks before streaming. These return plain JSON responses, not SSE.
+
+| Status | Body | When |
+|---|---|---|
+| 400 | `{ message: "projectId is required" }` / `{ message: "message is required" }` | missing fields |
+| 404 | `{ message: "Project not found" }` | **Change (P1):** the project service `GET /:id` with `x-user-id` fails |
+| 402 | `{ message: "Insufficient credits", code: "INSUFFICIENT_CREDITS" }` | the deduction is refused. **Change:** the AI never runs after a failed deduction. |
+| 502 | `{ message: "Credits service unavailable", code: "UPSTREAM_ERROR" }` | the auth service can't be reached |
+
+Credits are deducted (`AI_CREDIT_COST`, default 10) **before** streaming starts. The deduction uses `referenceId = requestId` (a UUID made for this request).
+
+Response headers, sent immediately with `res.flushHeaders()`:
+```
+Content-Type: text/event-stream; charset=utf-8
+Cache-Control: no-cache, no-transform
+Connection: keep-alive
+X-Accel-Buffering: no
+```
+
+Wire format. Every event is written as:
+```
+event: <type>\n
+data: <JSON>\n
+\n
+```
+**Change:** every 15 s the server also writes the heartbeat comment `: ping\n\n`. CloudFront closes an origin connection after 30 s without bytes, and the ALB after 60 s idle.
+
+Events
+
+| `event` | When | `data` |
+|---|---|---|
+| `start` | Right after the headers | `{ success: true, message: "AI started", requestId }` |
+| `tool_start` | The agent asked for a tool; one event per call | `{ tool: "create_file", args: { … } }` |
+| `folder_created` | `create_folder` succeeded | `{ success: true, operation: "folder_created", folder: { id, parentId, name, type } }` |
+| `file_created` | `create_file` succeeded | `{ success: true, operation: "file_created", file: { id, parentId, name, type, language, extension, content } }` |
+| `file_updated` | `update_file` succeeded | `{ success: true, operation: "file_updated", file: { … } }` |
+| `file_deleted` | `delete_file` succeeded | `{ success: true, operation: "file_deleted", file: { id, name } }` |
+| `message` | The agent produced text | `{ content: "…" }`. May come more than once per turn; the client replaces the last assistant bubble. |
+| `done` | The graph finished | `{ success: true, message: "done", finalMessage, credits }`. **Change:** includes `credits`. |
+| `error` | A failure after the stream started | `{ success: false, message, code? }`, then the stream ends |
+
+- `get_tree` and `get_file` results are not sent to the client because they are read-only. There is no generic `tool_result` event.
+- **On disconnect:** `res.on("close")` sets `disconnected = true` and **aborts the graph through an `AbortController` signal** (**Change**; only stopping the stream would leave the LLM running).
+- **Refund (Change, P1):** if the run fails before any write event (`*_created`, `*_updated`, `*_deleted`) was sent, call `/internal/credits/add { reason: "refund", referenceId: requestId }`.
+- **Limits:** `recursionLimit = AI_RECURSION_LIMIT`. The default is 80, because each tool round trip uses two graph steps. Hitting the limit sends `error { code: "AI_STEP_LIMIT" }` with a friendly message.
+
+What the client does with each event (`components/AIChat.jsx`)
+- `folder_created` / `file_created` / `file_updated` / `file_deleted`:
+  - Push `{ role: "tool", toolType: event, detail: data.file?.name ?? data.folder?.name }`.
+  - Call `reloadTree()`.
+- `message`: if the last message is an assistant message, replace its `content`; otherwise push `{ role: "assistant", content }`.
+- `error`: show an error bubble.
+- `done`:
+  - Stop the loading state.
+  - **Change (P1):** refresh the user with `getMe()` so the sidebar credits update.
+
+Parsing the stream on the client. Each event must be split into lines:
+```js
+buffer += decoder.decode(value, { stream: true });
+const events = buffer.split("\n\n");
+buffer = events.pop() ?? "";
+for (const evt of events) {
+  let type = "message", dataText = "";
+  for (const line of evt.split("\n")) {          // without this split, no event is ever parsed
+    if (line.startsWith("event:")) type = line.slice(6).trim();
+    else if (line.startsWith("data:")) dataText += line.slice(5).trim();
+  }                                              // ": ping" comment lines are ignored
+  if (dataText) onEvent(type, safeJson(dataText));
+}
+```
+
+### 6.2 Agent tools: the contract between the LLM and the AI service
+
+- Tools are created per request by `fileTools({ projectId, userId })`, built with `tool()` from `@langchain/core/tools` and `zod` schemas, and bound with `llm.bindTools(tools)`.
+- `projectId` and `userId` are **captured in closures**, so the LLM can never supply them.
+- Each tool calls the file service through `utils/fetchFileApi.js` (axios, with `x-user-id`).
+
+| Tool | Input schema | File service call | Returns (a JSON string) |
+|---|---|---|---|
+| `get_tree` | `z.object({})` | `GET /tree/:projectId` | `{ success, tree: CompactNode[] }`. `CompactNode = { id, parentId, name, type, language, extension, children }`. |
+| `get_file` | `{ fileId: z.string() }` | `GET /:id` | `{ success, file: { id, name, content, language, type, extension, parentId } }`. Not found or a folder → `{ success: false, error, instruction }`. |
+| `create_folder` | `{ name: z.string(), parentId: z.string().nullable() }` | `POST /create-folder` | `{ success, operation: "folder_created", folder }`. **Change:** a `null` parentId means the project root. |
+| `create_file` | `{ name, parentId: z.string(), content: z.string(), language: z.string().optional() }` | `POST /create-file` | `{ success, operation: "file_created", file }` |
+| `update_file` | `{ fileId, name, content }` | `POST /update/:id` | `{ success, operation: "file_updated", file }` |
+| `delete_file` | `{ fileId }` | `DELETE /:id` | `{ success, operation: "file_deleted", file: { id, name } }` |
+
+- Tools **return** `{ success: false, error }` instead of throwing, so the model can recover. A `409 DUPLICATE_NAME` comes back as an error the model can read.
+- The tool descriptions carry these rules:
+  - Call `get_tree` once, when the structure is unknown.
+  - Use the exact ids from `get_tree`.
+  - Never pass a folder id to `get_file`.
+  - Read a file before `update_file`.
+  - Create parent folders before their files.
+  - Send complete file content.
+  - Never use terminal commands to create, inspect or delete files.
+  - Don't stop after one file.
+  - Don't re-verify with `get_tree`.
+
+---
+
+## 7. Terminal service (`services/terminal`, port 8005)
+
+### 7.1 HTTP
+
+`GET /health` → `200 { "success": true, "service": "terminal" }`. Public at `/api/terminal/health`.
+
+### 7.2 Socket.IO
+
+- Path: `/socket.io` (the default).
+- Client: `io(VITE_TERMINAL_SERVICE_URL, { transports: ["websocket"], withCredentials: true })`.
+- `VITE_TERMINAL_SERVICE_URL` is the **gateway** URL in every environment (`http://localhost:8000` locally).
+  - **Change:** never connect straight to `:8005`, not even in dev, because that skips auth.
+- **Auth (Change):**
+  - The gateway authenticates the upgrade (§2.1) and injects `x-user-id`.
+  - The terminal service reads `socket.handshake.headers["x-user-id"]` and refuses the connection if it is missing.
+  - It **ignores any `userId` in payloads**. A `userId` sent by the client can't be trusted.
+
+| Direction | Event | Payload | Behaviour |
+|---|---|---|---|
+| client → server | `terminal:init` | `{ projectId, cols?: 80, rows?: 30 }` | Kill any existing pty for this socket. Fetch the tree from the file service with `x-user-id`; an empty tree means "not found". Sync it to `<WORKSPACE_ROOT>/<projectId>`. Spawn the shell. Reply `terminal:ready`. |
+| server → client | `terminal:ready` | `{ cols, rows }` | The client calls `fit()`, emits `terminal:resize` and focuses the terminal. |
+| server → client | `terminal:data` | `string` (raw pty output, may contain ANSI codes) | `terminal.write(data)` |
+| client → server | `terminal:write` | `string` (keystrokes) | `pty.write(String(data))` |
+| client → server | `terminal:resize` | `{ cols, rows }` | Ignored unless finite; `cols` clamped to 20–500 (default 80), `rows` to 5–200 (default 30); then `pty.resize` |
+| built-in | `disconnect` | — | Kill the pty and delete the session |
+
+- Errors are written into the terminal as red text: `\r\n\x1b[31m<message>\x1b[0m\r\n`.
+- When the shell exits, the server writes in yellow: `\r\n\x1b[33mShell exited with code <n>\x1b[0m\r\n`.
+- The client emits `terminal:init` inside its `connect` handler, so a reconnect starts a fresh session.
+- **Limits (Change, P1):** one pty per socket, at most 2 per user, and a 30-minute idle timeout.
+
+---
+
+## 8. Payment service (`services/payment`, port 8006)
+
+### 8.1 Plans (canonical)
+
+| key | Name | Price | `amount` (paise) | Credits | Notes |
+|---|---|---|---|---|---|
+| `free` | Free | ₹0 | — | 100 | Given at signup; can't be bought |
+| `pro` | Pro | ₹299 | 29 900 | 500 | Marked "Most popular" |
+| `team` | Team | ₹799 | 79 900 | 2 000 | A bigger pack; no team features |
+
+Credits are **one-time packs**: they never expire and never reset. See [PRD.md §6](PRD.md#6-plans-and-credits).
+
+### 8.2 `POST /api/payment/create` (protected)
+
+Request: `{ "plan": "pro" }`
+
+1. Look the plan up in `PLANS[plan]`. An unknown or `free` plan → `400 { message: "Plan is not found", code: "INVALID_PLAN" }`.
+2. Call `razorpay.orders.create({ amount, currency: "INR", receipt: "receipt_<Date.now()>", notes: { userId, plan } })`.
+3. Create a `Payment` with `{ userId, plan, amount, credits, currency: "INR", razorpayOrderId: order.id, status: "created" }`.
+
+Response
+```json
+201 {
+  "order": { "id": "order_Nk…", "amount": 29900, "currency": "INR" },
+  "plan":  { "name": "pro", "credits": 500 },
+  "keyId": "rzp_test_…"
+}
+```
+Errors: a Razorpay failure → `502 { code: "UPSTREAM_ERROR" }`.
+
+### 8.3 `POST /api/payment/verify` (protected)
+
+Request: the Razorpay Checkout handler's `response`, passed on unchanged:
+```json
+{ "razorpay_order_id": "order_…", "razorpay_payment_id": "pay_…", "razorpay_signature": "…" }
+```
+
+1. Any field missing → `400`.
+2. `Payment.findOne({ razorpayOrderId, userId })`. If not found → `404`.
+   - **Change:** the lookup also filters by `userId`.
+   - **Change:** credits go to `payment.userId`, never to whoever made the call.
+3. Compute `expected = HMAC_SHA256(RAZORPAY_KEY_SECRET, "<order_id>|<payment_id>")` as hex.
+   - Compare it with `crypto.timingSafeEqual` (**Change**; length-check first).
+   - Mismatch → set `status: "failed"` (only if it was `created`) → `400 { message: "Invalid payment signature", code: "INVALID_SIGNATURE" }`.
+4. **Atomic transition (Change):**
+   - `findOneAndUpdate({ _id, status: { $in: ["created","failed"] } }, { $set: { status: "paid", razorpayPaymentId } })`.
+   - If it is already `paid` with `creditsAppliedAt` set → `409 { code: "PAYMENT_ALREADY_VERIFIED" }`.
+   - If it is `paid` but `creditsAppliedAt` is still null → go straight to step 5. Calling verify again is a safe retry.
+5. Call the auth service `/internal/credits/add { userId: payment.userId, credits: payment.credits, reason: "payment", referenceId: payment._id }`. The call is idempotent.
+   - On success: set `creditsAppliedAt = now` and return `200 { message: "Payment verified", credits }`.
+   - On failure: return `502 { message: "Payment received. Credits will be added shortly.", code: "CREDITS_PENDING" }`. The payment stays `paid` and can be retried.
+
+On the frontend: load `https://checkout.razorpay.com/v1/checkout.js` from `index.html`, then:
+```js
+new window.Razorpay({
+  key: data.keyId,
+  amount: data.order.amount,
+  currency: data.order.currency ?? "INR",
+  name: "CodeNexus",
+  description: `${plan.name} plan`,
+  order_id: data.order.id,
+  handler: async (r) => { await verifyPayment(r); await refreshMe(); },
+  theme: { color: "#4f46e5" },
+}).open();
+```
+
+### 8.4 `POST /api/payment/webhook` (P2, optional)
+
+- No `protect`, and the gateway sends no `x-user-id`. It needs the raw body (`express.raw`) to check `X-Razorpay-Signature` against `RAZORPAY_WEBHOOK_SECRET`.
+- On `payment.captured` it runs the same steps 4–5 for the order. Doing so recovers payments whose browser closed before `/verify` ran.
+
+---
+
+## 9. Frontend API client map
+
+| File | Function | Calls |
+|---|---|---|
+| `src/utils/axios.js` | axios instance | `baseURL: import.meta.env.VITE_SERVER_URL`, `withCredentials: true` |
+| `src/features/login.js` | `login(token)` | `POST /api/auth/login` |
+| `src/features/me.js` | `getMe()` | `GET /api/me` |
+| `src/features/logout.js` | `logout()` | `GET /api/auth/logout` |
+| `src/features/project.js` | `createProject`, `getAllProjects`, `getStarredProjects`, `getProject`, `toggleStar`, `deleteProject` | §4 |
+| `src/features/file.js` | `createRootFolder`, `createFolder`, `createFile`, `updateFile`, `deleteFile`, `getFile`, `getTree` | §5 |
+| `src/features/payment.js` | `createPayment(planKey)`, `verifyPayment(payload)` | §8 |
+| `src/components/AIChat.jsx` | `handleChat()` with `fetch` and `ReadableStream` (not axios, not `EventSource`, because it is a POST) | §6.1 |
+| `src/components/Terminal.jsx` | socket.io client and `@xterm/xterm` + `@xterm/addon-fit` | §7.2 |
+
+---
+
+## 10. Environment variables (canonical)
+
+Each service keeps an `.env` (never committed) and an `.env.example` (committed). The AWS column shows ECS task-definition values.
+
+| Service | Variable | Local value | AWS value |
+|---|---|---|---|
+| gateway | `PORT` | `8000` | `8000` |
+| | `NODE_ENV` | `development` | `production` |
+| | `FRONTEND_URL` | `http://localhost:5173` | frontend CloudFront URL |
+| | `REDIS_URL` | `redis://localhost:6379` | `redis://<elasticache-primary-endpoint>:6379` (the gateway task needs it too) |
+| | `AUTH_SERVICE` · `PROJECT_SERVICE` · `FILE_SERVICE` · `AI_SERVICE` · `TERMINAL_SERVICE` · `PAYMENT_SERVICE` | `http://localhost:8001` … `:8006` | `http://auth:8001` · `http://project:8002` · `http://file:8003` · `http://ai:8004` · `http://terminal:8005` · `http://payment:8006` |
+| auth | `PORT` | `8001` | `8001` |
+| | `NODE_ENV` | `development` | `production` (switches the cookie options) |
+| | `MONGODB_URI` | `…/auth` | Atlas URI `…/auth` |
+| | `REDIS_URL` | as gateway | as gateway |
+| | `FIREBASE_SERVICE_ACCOUNT` | base64 of the service-account JSON (**Change:** never a committed `serviceAccountKey.json`) | from Secrets Manager |
+| | `INTERNAL_API_KEY` | random 32+ bytes | from Secrets Manager |
+| project | `PORT`, `MONGODB_URI` (`…/project`), `REDIS_URL` | `8002` | |
+| | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` (P1, for the delete cascade) |
+| file | `PORT`, `MONGODB_URI` (`…/file`) | `8003` | |
+| ai | `PORT` | `8004` | |
+| | `FILE_SERVICE_URL` · `AUTH_SERVICE_URL` · `PROJECT_SERVICE_URL` | `http://localhost:8003` · `:8001` · `:8002` | `http://file:8003` · `http://auth:8001` · `http://project:8002` |
+| | `OPENROUTER_API_KEY` | secret | secret |
+| | `LLM_MODEL` | `deepseek/deepseek-chat` (**open decision**) | same |
+| | `AI_CREDIT_COST` · `AI_RECURSION_LIMIT` | `10` · `80` | same |
+| | `INTERNAL_API_KEY` | same as auth | same |
+| terminal | `PORT` | `8005` | |
+| | `FRONTEND_URL` | `http://localhost:5173` | frontend CloudFront URL (Socket.IO CORS) |
+| | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` |
+| | `WORKSPACE_ROOT` | `<os.tmpdir()>/codenexus` (default) | `/tmp/codenexus` |
+| payment | `PORT`, `MONGODB_URI` (`…/payment`) | `8006` | |
+| | `RAZORPAY_KEY_ID` · `RAZORPAY_KEY_SECRET` | test keys | test keys, live keys later |
+| | `AUTH_SERVICE_URL` | `http://localhost:8001` | `http://auth:8001` |
+| | `INTERNAL_API_KEY` | same as auth | same |
+| | `RAZORPAY_WEBHOOK_SECRET` | — | P2 |
+| frontend | `VITE_SERVER_URL` | `http://localhost:8000` | `""` (same origin) or the backend CloudFront URL |
+| | `VITE_TERMINAL_SERVICE_URL` | `http://localhost:8000` | same as `VITE_SERVER_URL` (or `window.location.origin`) |
+| | `VITE_FIREBASE_API_KEY` · `_AUTH_DOMAIN` · `_PROJECT_ID` · `_STORAGE_BUCKET` · `_MESSAGING_SENDER_ID` · `_APP_ID` | Firebase web config | same |
+
+**Change:** the AI and terminal services get no `MONGODB_URI`, because neither has a model.
+
+---
+
+## 11. Error codes
+
+| `code` | HTTP | Meaning |
+|---|---|---|
+| `INSUFFICIENT_CREDITS` | 402 | Balance is below the cost of the AI request |
+| `INVALID_NAME` | 400 | The file or folder name failed the name check |
+| `INVALID_PARENT` | 400 | `parentId` is missing, deleted, not a folder, or in another project |
+| `DUPLICATE_NAME` | 409 | A sibling already has this name |
+| `INVALID_PLAN` | 400 | Unknown plan key |
+| `INVALID_SIGNATURE` | 400 | The Razorpay signature doesn't match |
+| `PAYMENT_ALREADY_VERIFIED` | 409 | The payment is already paid and credited |
+| `CREDITS_PENDING` | 502 | Paid, but adding the credits failed; safe to retry |
+| `AI_STEP_LIMIT` | SSE `error` | The agent hit `recursionLimit` |
+| `UPSTREAM_ERROR` | 502 | A dependent service or provider failed |
