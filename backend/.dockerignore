@@ -1,0 +1,16 @@
+# Keep secrets, local installs and noise out of every image.
+# Images are built from this backend/ folder: docker build -f services/<svc>/Dockerfile .
+**/node_modules
+**/.env
+**/.env.*
+**/serviceAccountKey*.json
+**/*-firebase-adminsdk-*.json
+**/*.pem
+**/*.key
+**/npm-debug.log*
+**/*.log
+**/coverage
+**/.DS_Store
+.git
+**/Dockerfile
+**/.dockerignore
