@@ -3,7 +3,8 @@ import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
 
-import { getMe, logout as logoutRequest } from "../features/auth.js";
+import { getMe } from "../features/me.js";
+import { logout as logoutRequest } from "../features/logout.js";
 import { signOutOfFirebase } from "../utils/firebase.js";
 import { clearUser, setUserData } from "../redux/userSlice.js";
 

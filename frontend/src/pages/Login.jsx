@@ -6,7 +6,7 @@ import { Bot, Code2, Loader2, SquareTerminal } from "lucide-react";
 import toast from "react-hot-toast";
 
 import Logo from "../components/Logo.jsx";
-import { login } from "../features/auth.js";
+import { login } from "../features/login.js";
 import { firebaseConfigured, signInWithGoogle } from "../utils/firebase.js";
 import { errorMessage } from "../utils/axios.js";
 import { setUserData } from "../redux/userSlice.js";

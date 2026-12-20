@@ -5,7 +5,7 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import FullScreenLoader from "./components/FullScreenLoader.jsx";
 import ProtectedRoute from "./components/ProtectedRoute.jsx";
 import Login from "./pages/Login.jsx";
-import { getMe } from "./features/auth.js";
+import { getMe } from "./features/me.js";
 import { setUserData, setUserStatus } from "./redux/userSlice.js";
 
 // The IDE pulls in Monaco and xterm, so load pages on demand.
