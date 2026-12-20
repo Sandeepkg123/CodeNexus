@@ -59,7 +59,7 @@ flowchart LR
     FILE --- M
     PAY --- M
 
-    AI -- HTTPS --> LLM[("OpenRouter<br/>LLM provider")]
+    AI -- HTTPS --> LLM[("OmniRoute, then Groq<br/>LLM providers")]
     PAY -- HTTPS --> RZP[("Razorpay")]
     AUTH -- verifyIdToken --> FB
 ```
@@ -205,9 +205,17 @@ const graph = new StateGraph(MessagesAnnotation)
 ```
 
 - **Model.**
-  - `utils/llm.js` exports one chat model. The default is OpenRouter with `LLM_MODEL=deepseek/deepseek-chat`.
-  - Use `ChatOpenAI` with `configuration: { baseURL: "https://openrouter.ai/api/v1" }`, or the OpenRouter LangChain package.
-  - Changing provider means changing this one file. Which provider and model to use is an **open decision**.
+  - `utils/llm.js` exports one chat model, a `FallbackChatModel` over an ordered chain. `LLM_PROVIDER` (default `omniroute,groq`) gives the provider order: every model in `OMNIROUTE_MODELS`, then every model in `GROQ_MODELS`. A provider without a base URL, key or models is skipped with a startup warning. `mock` (alone, development only) replaces the chain.
+  - Both providers speak OpenAI chat completions, so each model is a `ChatOpenAI` with `configuration: { baseURL }`, `maxRetries: 0` (the chain is the retry), `timeout: LLM_TIMEOUT_MS` (default 120 s), `useResponsesApi: false` and no temperature (some reasoning models reject one).
+  - **Fallback is per agent step.** Each `invoke` returns the first model that answers, so one run can span several models. On a failure:
+    - abort (Stop, tab closed): rethrow, no fallback
+    - `ContextOverflowError` or `INVALID_TOOL_RESULTS`: rethrow, since every model would reject the same request
+    - 400, 403, 404, 422: next model; this one cools down for 10 min
+    - 429, 5xx, or Groq's 400 `tool_use_failed`: next model; 60 s cooldown
+    - no HTTP status (timeout, network) or 401: skip the rest of that provider; the provider cools down for 60 s
+  - Cooling models move to the end of the order and are never dropped. Cooldowns are in memory, per process.
+  - If every model fails, one `LlmChainError` lists each `provider:model → status` (never the keys). The controller handles it like any run failure: SSE `error` with `AI_FAILED`, and a refund if no file was written.
+  - Changing provider means changing this one file. Provider choice is decided (D1).
 - **Tools.** `get_tree`, `get_file`, `create_folder`, `create_file`, `update_file`, `delete_file`. Their contract is in [api-design.md §6.2](api-design.md#62-agent-tools-the-contract-between-the-llm-and-the-ai-service).
   - Each tool is a closure over `{ projectId, userId }`, so the model can't reach another user's project.
 - **System prompt.**
@@ -285,7 +293,7 @@ sequenceDiagram
     participant AI as AI service
     participant P as Project
     participant A as Auth
-    participant L as LLM (OpenRouter)
+    participant L as LLM (OmniRoute, then Groq)
     participant F as File
     B->>G: POST /api/ai/chat {projectId,message,history} (fetch, credentials include)
     G->>AI: proxy + x-user-id (streaming)
@@ -452,7 +460,7 @@ flowchart TB
     end
     GWs & AUs & PRs --- RC
     ECS --> ATLAS[("MongoDB Atlas")]
-    ECS --> EXT[("OpenRouter · Razorpay · Firebase")]
+    ECS --> EXT[("OmniRoute · Groq · Razorpay · Firebase")]
     ECR[("ECR: gateway, auth-service, …")] -. images .-> ECS
 ```
 
@@ -549,12 +557,13 @@ Every row compares an alternative (a simpler approach, or how an earlier version
 | 33 | AI payloads | Tool results and SSE events echo full file content | Summaries without `content`; the client re-fetches open files | Smaller model context and stream |
 | 34 | Preview | `srcdoc` iframe | Sandboxed without `allow-same-origin`, plus an in-memory storage shim | Previewed code can't read the app's session or storage |
 | 35 | Dev watcher | `nodemon` | `node --watch` | Built into Node, one less dependency |
+| 36 | LLM provider | OpenRouter with one model (`deepseek/deepseek-chat`) | OmniRoute models first, then Groq, in one `FallbackChatModel`: each agent step goes to the next model when one fails, with cooldowns (§5.1). `maxRetries: 0`, a per-call timeout, `useResponsesApi: false`. OpenRouter is removed. | The user's choice (D1). One missing, rate-limited or unreachable model no longer fails a paid request. |
 
 ## 13. Open decisions
 
 | # | Decision | Default until decided |
 |---|---|---|
-| D1 | LLM provider and model | OpenRouter `deepseek/deepseek-chat` behind `utils/llm.js` |
+| D1 | LLM provider and model | **Decided:** OmniRoute first (`OMNIROUTE_MODELS`), Groq as the fallback (`GROQ_MODELS`), no OpenRouter, all behind `utils/llm.js` (§5.1, §12 #36) |
 | D2 | Build order: everything at once, or phase by phase with a review at each | Phase by phase (implementation plan) |
 | D3 | Hosting: AWS with two CloudFront distributions, AWS with one, or a cheaper single-VM option | AWS with a single CloudFront distribution |
 | D4 | Terminal on AWS before the sandbox exists | Local use, plus at most a private demo whose URL isn't shared, until the P2 sandbox exists (§9) |
