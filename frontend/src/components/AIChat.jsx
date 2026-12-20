@@ -7,6 +7,10 @@ import ToolBadge, { TOOL_META } from "./ToolBadge.jsx";
 import { SERVER_URL } from "../utils/axios.js";
 import { readEventStream } from "../utils/sse.js";
 import { setCredits } from "../redux/userSlice.js";
+import { useAuth } from "../hooks/useAuth.js";
+
+// The server keeps only the last 6 user/assistant turns; don't send more than that.
+const MAX_HISTORY_MESSAGES = 12;
 
 const SUGGESTIONS = [
   "Build a digital clock with HTML, CSS and JS",
@@ -64,6 +68,7 @@ function Bubble({ message }) {
 export default function AIChat({ projectId, onFilesChanged }) {
   const dispatch = useDispatch();
   const navigate = useNavigate();
+  const { refreshUser } = useAuth();
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -81,7 +86,7 @@ export default function AIChat({ projectId, onFilesChanged }) {
   }
 
   function onEvent(type, data) {
-    // start, done and error carry the balance after the deduction or refund.
+    // done and error carry the balance after the deduction (or refund).
     if (Number.isFinite(data?.credits)) dispatch(setCredits(data.credits));
 
     if (TOOL_META[type]) {
@@ -114,6 +119,7 @@ export default function AIChat({ projectId, onFilesChanged }) {
     // History sent to the server: plain user/assistant turns, before this message.
     const history = messages
       .filter((m) => (m.role === "user" || m.role === "assistant") && m.content)
+      .slice(-MAX_HISTORY_MESSAGES)
       .map(({ role, content }) => ({ role, content }));
 
     push({ role: "user", content: message });
@@ -156,6 +162,8 @@ export default function AIChat({ projectId, onFilesChanged }) {
     } finally {
       abortRef.current = null;
       setLoading(false);
+      // Always re-read the balance: Stop or a dropped stream ends without a done/error event.
+      refreshUser();
     }
   }
 
