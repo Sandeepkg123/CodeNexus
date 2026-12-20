@@ -12,13 +12,13 @@
 |---|---|---|---|
 | 0 Scaffold | Done | `docker compose up -d`, `npm run dev` | — |
 | 1 Gateway | Done | header stripping, `/internal` 404 (encoded and uppercase too), 502, unbuffered SSE, WebSocket auth | — |
-| 2 Auth | Done | with a fake Firebase Auth emulator: login, cookie flags, multi-device sessions, logout | a real Google login (`FIREBASE_SERVICE_ACCOUNT`, `VITE_FIREBASE_*`) |
+| 2 Auth | Done | real Firebase: ID token verified by `firebase-admin`, user created in Atlas with 100 credits, cookie flags, logout; the Google popup opens for the project. Earlier: emulator, multi-device sessions | a person signing in with their own Google account |
 | 3 Project + dashboard | Done | CRUD, ownership 404s, cache TTLs; browser: dashboard, star, delete, search | — |
 | 4 File + IDE | Done | tree, duplicates, cascade delete, 413s; browser: explorer, tabs, save, Ctrl+S, preview | — |
-| 5 AI | Done | with `LLM_PROVIDER=mock`: full event stream, refunds, 402/404/503, heartbeat, client abort | the real model (`OPENROUTER_API_KEY`) and [prompts/test-prompts.md](prompts/test-prompts.md) |
-| 6 Terminal | Done | auth on upgrade, ownership, env allowlist, resize, limits, sync; browser and container | — |
+| 5 AI | Done | real OmniRoute → Groq chain: tool calls on the first models, fallback on a missing model, OmniRoute down, mid-run switch; browser: counter app built and run in the preview. Earlier with `mock`: refunds, 402/404/503, heartbeat, abort | the rest of [prompts/test-prompts.md](prompts/test-prompts.md) |
+| 6 Terminal | Done | auth on upgrade, ownership, env allowlist, resize, limits, sync; `terminal:sync` after AI, save, create and delete; browser and container | — |
 | 7 Credits | Done | idempotent deduct and add, concurrency, session merge with `KEEPTTL` | — |
-| 8 Payment + Plan | Done | signature, idempotency, `CREDITS_PENDING` retry, concurrency (no Razorpay calls) | a real checkout with Razorpay test keys |
+| 8 Payment + Plan | Done | real Razorpay test checkout (card + OTP): order, verify, 500 credits added once, payment `paid` in Atlas. Earlier: signature, idempotency, `CREDITS_PENDING` retry, concurrency | — |
 | 9 Responsive | Done | no horizontal scroll at 360, 768 and 1280 px; drawer; mobile IDE tabs | — |
 | 10 Docker | Done | all seven images build, run as `node`, contain no `.env`; `--profile full` end to end | — |
 | 11 AWS | Not started | — | AWS account and credentials |

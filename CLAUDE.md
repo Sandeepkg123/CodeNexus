@@ -6,7 +6,7 @@ Guidance for Claude Code when working in this repository.
 
 **CodeNexus** is a browser code editor with an AI coding agent, similar to Cursor or Bolt. It is a MERN microservices app.
 
-**Status (2026-12-20):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real Firebase, LLM (OmniRoute, Groq) and Razorpay testing is waiting for credentials. The per-phase progress table is in `docs/implementation-plan.md`.
+**Status (2026-12-20):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real credentials are in the local `.env` files and tested end to end in the browser: Firebase login with Atlas, the OmniRoute → Groq model chain, and a Razorpay test checkout. The per-phase progress table is in `docs/implementation-plan.md`.
 
 ## Read first
 
@@ -84,7 +84,7 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
   - The server writes `event: <type>\ndata: <json>\n\n`, plus a `: ping` heartbeat every 15 s.
   - The event names are fixed: `start`, `tool_start`, `folder_created`, `file_created`, `file_updated`, `file_deleted`, `message`, `done`, `error`.
 - **Socket.IO (terminal):**
-  - `terminal:init {projectId, cols, rows}`, `terminal:ready`, `terminal:data`, `terminal:write`, `terminal:resize`.
+  - `terminal:init {projectId, cols, rows}`, `terminal:ready`, `terminal:data`, `terminal:write`, `terminal:resize`, `terminal:sync` / `terminal:synced` (re-sync after file changes).
   - The client always connects **through the gateway** with `transports: ["websocket"]`.
 - **AI tools:**
   - They are closures over `{ projectId, userId }` and return JSON strings.
@@ -129,7 +129,7 @@ The full list is in `docs/system-design.md` §12.
 
 - Build one phase at a time. Run that phase's **Check** before starting the next.
 - Keep the existing names, ports, routes and UI unless a §12 decision says otherwise.
-- Never commit `.env`, `serviceAccountKey*.json` or keys. Docker images use `.dockerignore`.
+- Never commit `.env`, `serviceAccount*.json` or keys. Docker images use `.dockerignore`.
 - Don't deploy the terminal publicly until the Phase 12 sandbox exists. From the shell, a user can call internal services (`file:8003`…) directly and forge `x-user-id`; the env allowlist doesn't stop that.
 - Before adding a dependency, check that it isn't already in `backend/package.json`.
 
