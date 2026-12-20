@@ -1,11 +1,32 @@
 # Local development infrastructure.
-#   docker compose up -d          # Redis + MongoDB
+#   docker compose up -d                  # Redis + MongoDB only (for npm run dev)
+#   docker compose --profile full up -d --build
+#                                         # + all seven services from their Dockerfiles
 #   docker compose ps
 # Ports are bound to 127.0.0.1 only, so nothing is exposed on your LAN.
 # MongoDB here is a stand-in until the MongoDB Atlas URI is configured;
 # each service uses its own database on it (auth, project, file, payment).
+#
+# The "full" profile reads secrets from a root .env file (gitignored; see
+# .env.example). Only the gateway is published (GATEWAY_PORT, default 8000).
+# Without credentials, login returns 503, the AI returns AI_NOT_CONFIGURED and
+# payments return PAYMENTS_NOT_CONFIGURED. For a credential-free run with the
+# mock LLM use: CODENEXUS_NODE_ENV=development LLM_PROVIDER=mock.
 
 name: codenexus
+
+# Shared settings for the seven backend services (profile "full" only).
+# INTERNAL_API_KEY goes only to the services that use it: auth (checks it), ai and payment (send it).
+x-backend: &backend
+  profiles: ["full"]
+  restart: unless-stopped
+  depends_on:
+    redis: { condition: service_healthy }
+    mongo: { condition: service_healthy }
+
+x-common-env: &common-env
+  NODE_ENV: ${CODENEXUS_NODE_ENV:-production}
+  HOST: 0.0.0.0 # listen inside the container network; only the gateway is published
 
 services:
   redis:
@@ -34,6 +55,96 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
+
+  gateway:
+    <<: *backend
+    build: { context: ./backend, dockerfile: gateway/Dockerfile }
+    image: codenexus/gateway
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+    environment:
+      <<: *common-env
+      PORT: "8000"
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      REDIS_URL: redis://redis:6379
+      AUTH_SERVICE: http://auth:8001
+      PROJECT_SERVICE: http://project:8002
+      FILE_SERVICE: http://file:8003
+      AI_SERVICE: http://ai:8004
+      TERMINAL_SERVICE: http://terminal:8005
+      PAYMENT_SERVICE: http://payment:8006
+
+  auth:
+    <<: *backend
+    build: { context: ./backend, dockerfile: services/auth/Dockerfile }
+    image: codenexus/auth
+    environment:
+      <<: *common-env
+      PORT: "8001"
+      MONGODB_URI: ${AUTH_MONGODB_URI:-mongodb://mongo:27017/auth}
+      REDIS_URL: redis://redis:6379
+      FIREBASE_SERVICE_ACCOUNT: ${FIREBASE_SERVICE_ACCOUNT:-}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
+
+  project:
+    <<: *backend
+    build: { context: ./backend, dockerfile: services/project/Dockerfile }
+    image: codenexus/project
+    environment:
+      <<: *common-env
+      PORT: "8002"
+      MONGODB_URI: ${PROJECT_MONGODB_URI:-mongodb://mongo:27017/project}
+      REDIS_URL: redis://redis:6379
+      FILE_SERVICE_URL: http://file:8003
+
+  file:
+    <<: *backend
+    build: { context: ./backend, dockerfile: services/file/Dockerfile }
+    image: codenexus/file
+    environment:
+      <<: *common-env
+      PORT: "8003"
+      MONGODB_URI: ${FILE_MONGODB_URI:-mongodb://mongo:27017/file}
+
+  ai:
+    <<: *backend
+    build: { context: ./backend, dockerfile: services/ai/Dockerfile }
+    image: codenexus/ai
+    environment:
+      <<: *common-env
+      PORT: "8004"
+      LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek/deepseek-chat}
+      FILE_SERVICE_URL: http://file:8003
+      AUTH_SERVICE_URL: http://auth:8001
+      PROJECT_SERVICE_URL: http://project:8002
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
+
+  terminal:
+    <<: *backend
+    build: { context: ./backend, dockerfile: services/terminal/Dockerfile }
+    image: codenexus/terminal
+    # Deliberately no INTERNAL_API_KEY or other secrets: a terminal user can read this env.
+    environment:
+      NODE_ENV: ${CODENEXUS_NODE_ENV:-production}
+      HOST: 0.0.0.0
+      PORT: "8005"
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      FILE_SERVICE_URL: http://file:8003
+
+  payment:
+    <<: *backend
+    build: { context: ./backend, dockerfile: services/payment/Dockerfile }
+    image: codenexus/payment
+    environment:
+      <<: *common-env
+      PORT: "8006"
+      MONGODB_URI: ${PAYMENT_MONGODB_URI:-mongodb://mongo:27017/payment}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      AUTH_SERVICE_URL: http://auth:8001
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
 
 volumes:
   mongo-data:
