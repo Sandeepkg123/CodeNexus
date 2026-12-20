@@ -9,8 +9,8 @@ import { readEventStream } from "../utils/sse.js";
 import { setCredits } from "../redux/userSlice.js";
 import { useAuth } from "../hooks/useAuth.js";
 
-// The server keeps only the last 6 user/assistant turns; don't send more than that.
-const MAX_HISTORY_MESSAGES = 12;
+// The server keeps only the last 6 user/assistant messages (api-design §6.1); don't send more.
+const MAX_HISTORY_MESSAGES = 6;
 
 const SUGGESTIONS = [
   "Build a digital clock with HTML, CSS and JS",
