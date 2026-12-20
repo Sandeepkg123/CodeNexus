@@ -119,6 +119,32 @@ io.on("connection", (socket) => {
     }
   });
 
+  // The editor changed files (AI run, save, create, rename, delete): copy them
+  // into the running shell's workspace. Uses the session's own project and user,
+  // never anything from the client. One sync at a time per socket; requests
+  // that arrive during a sync are folded into one more pass.
+  socket.on("terminal:sync", async () => {
+    const session = sessions.get(socket.id);
+    if (!session) return;
+    if (session.syncing) {
+      session.syncAgain = true;
+      return;
+    }
+    session.syncing = true;
+    try {
+      do {
+        session.syncAgain = false;
+        await syncProject({ projectId: session.projectId, userId: session.userId });
+      } while (session.syncAgain && sessions.get(socket.id) === session);
+      socket.emit("terminal:synced", { success: true });
+    } catch (err) {
+      console.error("[terminal] sync failed:", err.message);
+      socket.emit("terminal:synced", { success: false });
+    } finally {
+      session.syncing = false;
+    }
+  });
+
   socket.on("terminal:write", (data) => {
     const session = sessions.get(socket.id);
     if (!session || typeof data !== "string" || data.length > MAX_INPUT_CHUNK) return;
