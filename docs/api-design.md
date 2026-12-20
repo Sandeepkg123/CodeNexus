@@ -391,7 +391,7 @@ for (const evt of events) {
 | `get_tree` | `z.object({})` | `GET /tree/:projectId` | `{ success, tree: CompactNode[] }`. `CompactNode = { id, parentId, name, type, language, extension, children }`. |
 | `get_file` | `{ fileId: z.string() }` | `GET /:id` | `{ success, file: { id, name, content, language, type, extension, parentId } }`. Not found or a folder → `{ success: false, error, instruction }`. |
 | `create_folder` | `{ name: z.string(), parentId: z.string().nullable() }` | `POST /create-folder` | `{ success, operation: "folder_created", folder }`. **Change:** a `null` parentId means the project root. |
-| `create_file` | `{ name, parentId: z.string(), content: z.string(), language: z.string().optional() }` | `POST /create-file` | `{ success, operation: "file_created", file }` |
+| `create_file` | `{ name, parentId: z.string().nullable(), content: z.string(), language: z.string().optional() }` | `POST /create-file` | `{ success, operation: "file_created", file }` |
 | `update_file` | `{ fileId, name: z.string().optional(), content }` (`name` only when renaming) | `POST /update/:id` | `{ success, operation: "file_updated", file }` |
 | `delete_file` | `{ fileId }` | `DELETE /:id` | `{ success, operation: "file_deleted", file: { id, name, type } }` |
 

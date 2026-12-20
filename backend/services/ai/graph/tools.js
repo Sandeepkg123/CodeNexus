@@ -116,7 +116,7 @@ export function fileTools({ projectId, userId }) {
         "Never use terminal commands to create files.",
       schema: z.object({
         name: z.string().describe("File name with extension, e.g. index.html (no slashes)"),
-        parentId: z.string().describe("Id of the folder to create the file in"),
+        parentId: z.string().nullable().describe("Id of the folder to create the file in, or null for the project root"),
         content: z.string().describe("The complete file content"),
         language: z.string().optional().describe("Monaco language id, e.g. html, css, javascript"),
       }),
