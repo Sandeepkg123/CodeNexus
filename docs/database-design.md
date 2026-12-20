@@ -143,9 +143,10 @@ creditTransactionSchema.index({ userId: 1, reason: 1, referenceId: 1 }, { unique
   1. Insert the ledger row first.
   2. If it fails with error 11000 (duplicate key), skip the `$inc`; this is a retry.
   3. Otherwise run the `$inc` and write `balanceAfter`.
-- **Deduct:**
-  1. Run the conditional `$inc`.
-  2. If it succeeds, insert the ledger row.
+- **Deduct** (idempotent too, on `referenceId = requestId`):
+  1. Insert the ledger row first. A duplicate key means this request was already charged: return the current balance with `alreadyApplied: true`.
+  2. Run the conditional `$inc` (`credits: { $gte: amount }`).
+  3. If it matches nothing, delete the ledger row again and return `402 INSUFFICIENT_CREDITS` (or `404` for an unknown user). Otherwise write `balanceAfter`.
 - A process crash between these steps can leave the ledger and the balance out of step. Replica-set transactions (`session.withTransaction`) close that gap and are optional. Atlas M0 supports them.
 
 ### 2.3 `Project` (project DB → `projects`)
@@ -193,10 +194,12 @@ const fileSchema = new mongoose.Schema({
 fileSchema.index({ projectId: 1, owner: 1, isDeleted: 1 });               // tree query
 fileSchema.index({ parentId: 1, isDeleted: 1 });                          // children / cascade
 fileSchema.index(                                                         // Change: no duplicate siblings
-  { projectId: 1, parentId: 1, name: 1 },
+  { owner: 1, projectId: 1, parentId: 1, name: 1 },                       // owner first: see below
   { unique: true, partialFilterExpression: { isDeleted: false } }
 );
 ```
+
+`owner` leads the unique index so the uniqueness is scoped to the owner: a request from another user, which the ownership rule already turns into a 404, can never hold or block a name inside a project it doesn't own.
 
 Invariants
 1. **One root folder per project.**
@@ -306,11 +309,13 @@ Notes
 | Path | Contents | Lifetime |
 |---|---|---|
 | `WORKSPACE_ROOT/<projectId>/` | The project's files as they were at `terminal:init`. The root folder's *children* are written straight into this directory. | Until the task restarts. With Fargate's ephemeral storage, everything is lost on redeploy. |
+| `WORKSPACE_ROOT/.manifests/<projectId>.json` | The relative paths written by the last sync | Same as the workspace |
 
 - **One-way sync, DB → disk**, at init only.
 - Files the shell creates (`node_modules`, build output) are **not** saved back to MongoDB. Edits made in the editor afterwards don't reach disk until the next init.
 - **Change, P1:**
-  - Before syncing, wipe `WORKSPACE_ROOT/<projectId>`, so that files deleted in the editor don't remain on disk.
+  - Files that were in the previous sync's manifest but are no longer in the tree are deleted, so files deleted in the editor don't remain on disk. **Implementation change:** the plan said to wipe the folder, but that also deleted `node_modules` and build output on every terminal open. Files the shell created itself are left alone.
+  - Symlinks at a file's path are replaced, and parent folders are checked with `realpath`, so a symlink can't redirect a write outside the workspace.
   - Resolve each path with `path.resolve` and check that it stays inside the workspace.
 - **Isolation (P2):** a per-user directory and an unprivileged OS user, or one container per session. See [system-design.md §9](system-design.md#9-security-model).
 
