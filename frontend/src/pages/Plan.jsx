@@ -1,0 +1,173 @@
+import { useState } from "react";
+import { useDispatch, useSelector } from "react-redux";
+import { useNavigate } from "react-router-dom";
+import { motion } from "motion/react";
+import { ArrowLeft, Check, Coins, Loader2, Rocket, Users, Zap } from "lucide-react";
+import toast from "react-hot-toast";
+
+import { createPayment, verifyPayment } from "../features/payment.js";
+import { errorMessage } from "../utils/axios.js";
+import { setCredits } from "../redux/userSlice.js";
+
+// Display copy only: the server decides price and credits from the plan name.
+const PLANS = [
+  {
+    key: "free",
+    name: "Free",
+    price: "₹0",
+    credits: 100,
+    icon: Zap,
+    features: ["100 credits on sign-up", "10 AI requests", "Editor, preview and terminal"],
+  },
+  {
+    key: "pro",
+    name: "Pro",
+    price: "₹299",
+    credits: 500,
+    icon: Rocket,
+    popular: true,
+    features: ["500 credits", "50 AI requests", "Everything in Free"],
+  },
+  {
+    key: "team",
+    name: "Team",
+    price: "₹799",
+    credits: 2000,
+    icon: Users,
+    features: ["2000 credits", "200 AI requests", "Best value per credit"],
+  },
+];
+
+function openCheckout(options) {
+  return new Promise((resolve, reject) => {
+    if (!window.Razorpay) {
+      reject(new Error("Razorpay checkout didn't load. Check your connection and try again."));
+      return;
+    }
+    const checkout = new window.Razorpay({
+      ...options,
+      handler: resolve,
+      modal: { ondismiss: () => reject(Object.assign(new Error("Payment cancelled"), { cancelled: true })) },
+    });
+    checkout.on("payment.failed", (response) => reject(new Error(response?.error?.description || "Payment failed")));
+    checkout.open();
+  });
+}
+
+export default function Plan() {
+  const dispatch = useDispatch();
+  const navigate = useNavigate();
+  const userData = useSelector((state) => state.user.userData);
+  const [buying, setBuying] = useState(null);
+
+  async function buy(plan) {
+    setBuying(plan.key);
+    try {
+      const { order, plan: serverPlan, keyId } = await createPayment(plan.key);
+      const response = await openCheckout({
+        key: keyId,
+        order_id: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        name: "CodeNexus",
+        description: `${serverPlan.name} plan: ${serverPlan.credits} credits`,
+        prefill: { name: userData?.name, email: userData?.email },
+        theme: { color: "#8b5cf6" },
+      });
+      const result = await verifyPayment(response);
+      if (Number.isFinite(result.credits)) dispatch(setCredits(result.credits));
+      toast.success(`Payment successful. ${serverPlan.credits} credits added!`);
+    } catch (err) {
+      if (!err.cancelled) toast.error(errorMessage(err, "Payment failed"));
+    } finally {
+      setBuying(null);
+    }
+  }
+
+  return (
+    <div className="min-h-full overflow-y-auto">
+      <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:py-10">
+        <div className="flex items-center justify-between gap-3">
+          <button onClick={() => navigate(-1)} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-muted hover:bg-panel hover:text-white">
+            <ArrowLeft className="h-4 w-4" /> Back
+          </button>
+          <div className="flex items-center gap-2 rounded-lg border border-line bg-panel px-3 py-1.5 text-sm">
+            <Coins className="h-4 w-4 text-amber-400" />
+            <span className="text-muted">Balance</span>
+            <span className="font-semibold">{userData?.credits ?? 0}</span>
+          </div>
+        </div>
+
+        <div className="mt-8 text-center">
+          <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">
+            Get more <span className="text-brand">AI credits</span>
+          </h1>
+          <p className="mt-3 text-muted">Pick a pack. Credits are added to your account as soon as the payment is verified.</p>
+        </div>
+
+        <div className="mt-10 grid grid-cols-1 gap-5 md:grid-cols-3">
+          {PLANS.map((plan, i) => {
+            const Icon = plan.icon;
+            const isFree = plan.key === "free";
+            return (
+              <motion.div
+                key={plan.key}
+                initial={{ opacity: 0, y: 16 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: i * 0.08 }}
+                className={`relative flex flex-col rounded-2xl border bg-panel p-6 ${
+                  plan.popular ? "border-violet-500/60 shadow-xl shadow-violet-500/10" : "border-line"
+                }`}
+              >
+                {plan.popular && (
+                  <span className="bg-brand absolute -top-3 left-1/2 -translate-x-1/2 rounded-full px-3 py-0.5 text-xs font-medium text-white">
+                    Most popular
+                  </span>
+                )}
+                <div className="flex items-center gap-3">
+                  <div className="grid h-10 w-10 place-items-center rounded-xl bg-panel-2 text-accent">
+                    <Icon className="h-5 w-5" />
+                  </div>
+                  <h2 className="text-lg font-semibold">{plan.name}</h2>
+                </div>
+                <div className="mt-5 flex items-baseline gap-2">
+                  <span className="text-4xl font-semibold">{plan.price}</span>
+                  <span className="text-sm text-muted">{isFree ? "" : "one-time"}</span>
+                </div>
+                <div className="mt-1 text-sm text-muted">{plan.credits} credits</div>
+
+                <ul className="mt-6 flex-1 space-y-2.5">
+                  {plan.features.map((f) => (
+                    <li key={f} className="flex items-center gap-2 text-sm text-slate-300">
+                      <Check className="h-4 w-4 shrink-0 text-emerald-400" />
+                      {f}
+                    </li>
+                  ))}
+                </ul>
+
+                {isFree ? (
+                  <div className="mt-6 rounded-lg border border-line px-4 py-2.5 text-center text-sm text-muted">Included</div>
+                ) : (
+                  <button
+                    onClick={() => buy(plan)}
+                    disabled={Boolean(buying)}
+                    className={`mt-6 flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium transition disabled:opacity-60 ${
+                      plan.popular ? "bg-brand text-white hover:opacity-90" : "bg-panel-2 text-white hover:bg-line"
+                    }`}
+                  >
+                    {buying === plan.key && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Buy {plan.name}
+                  </button>
+                )}
+              </motion.div>
+            );
+          })}
+        </div>
+
+        <p className="mt-10 text-center text-sm text-muted">
+          One-time credit packs. Credits never expire. 1 AI request = 10 credits.
+        </p>
+      </div>
+    </div>
+  );
+}
