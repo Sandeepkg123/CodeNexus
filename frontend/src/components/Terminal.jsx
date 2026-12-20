@@ -35,9 +35,11 @@ const STATUS = {
 };
 
 /** A shell in the project's workspace. Only projectId is sent: the server knows who you are. */
-export default function Terminal({ projectId }) {
+export default function Terminal({ projectId, syncKey = 0 }) {
   const containerRef = useRef(null);
   const terminalRef = useRef(null);
+  const socketRef = useRef(null);
+  const readyRef = useRef(false);
   const [status, setStatus] = useState("connecting");
   const [session, setSession] = useState(0); // bump to restart the shell
 
@@ -68,6 +70,8 @@ export default function Terminal({ projectId }) {
     safeFit();
 
     const socket = io(TERMINAL_URL, { transports: ["websocket"], withCredentials: true });
+    socketRef.current = socket;
+    readyRef.current = false;
 
     const emitResize = () => socket.connected && socket.emit("terminal:resize", { cols: terminal.cols, rows: terminal.rows });
 
@@ -79,6 +83,7 @@ export default function Terminal({ projectId }) {
     });
     socket.on("terminal:data", (data) => terminal.write(data));
     socket.on("terminal:ready", () => {
+      readyRef.current = true;
       setStatus("ready");
       safeFit();
       emitResize();
@@ -87,7 +92,10 @@ export default function Terminal({ projectId }) {
       if (!active || active === document.body || containerRef.current?.contains(active)) terminal.focus();
     });
     socket.on("connect_error", () => setStatus("offline"));
-    socket.on("disconnect", () => setStatus("offline"));
+    socket.on("disconnect", () => {
+      readyRef.current = false;
+      setStatus("offline");
+    });
 
     const input = terminal.onData((data) => socket.emit("terminal:write", data));
     const resized = terminal.onResize(() => emitResize());
@@ -105,8 +113,21 @@ export default function Terminal({ projectId }) {
       socket.disconnect();
       terminal.dispose();
       terminalRef.current = null;
+      socketRef.current = null;
+      readyRef.current = false;
     };
   }, [projectId, session]);
+
+  // The project's files changed in the editor: copy them into the shell's workspace.
+  // A shell that starts later gets them from terminal:init instead.
+  useEffect(() => {
+    if (!syncKey) return;
+    const timer = setTimeout(() => {
+      const socket = socketRef.current;
+      if (socket?.connected && readyRef.current) socket.emit("terminal:sync");
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [syncKey]);
 
   return (
     <div className="flex h-full flex-col bg-canvas">

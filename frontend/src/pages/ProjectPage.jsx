@@ -75,9 +75,13 @@ export default function ProjectPage() {
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
 
+  // Bumped after every file change, so the terminal re-syncs its copy of the project.
+  const [filesVersion, setFilesVersion] = useState(0);
+
   const reloadTree = useCallback(async () => {
     const next = await getTree(projectId);
     setTree(next);
+    setFilesVersion((v) => v + 1);
     return next;
   }, [projectId]);
 
@@ -332,7 +336,7 @@ export default function ProjectPage() {
             <div className={panelClass.preview}>{previewVisible && preview}</div>
           </div>
           <div className={panelClass.terminal}>
-            <BottomPanel />
+            <BottomPanel syncKey={filesVersion} />
           </div>
         </div>
 
