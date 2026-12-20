@@ -314,7 +314,7 @@ Checks before streaming. These return plain JSON responses, not SSE.
 | 404 | `{ message: "Project not found" }` | **Change (P1):** the project service `GET /:id` with `x-user-id` fails |
 | 402 | `{ message: "Insufficient credits", code: "INSUFFICIENT_CREDITS" }` | the deduction is refused. **Change:** the AI never runs after a failed deduction. |
 | 502 | `{ message: "Credits service unavailable", code: "UPSTREAM_ERROR" }` | the auth service can't be reached |
-| 503 | `{ message, code: "AI_NOT_CONFIGURED" }` | the LLM isn't configured (no `OPENROUTER_API_KEY`). Checked **before** charging, so nothing is deducted. |
+| 503 | `{ message, code: "AI_NOT_CONFIGURED" }` | the LLM isn't configured: no provider in `LLM_PROVIDER` has a base URL, key and models, a provider name is unknown, `mock` is combined with another provider, or `mock` runs in production. Checked **before** charging, so nothing is deducted. |
 
 Credits are deducted (`AI_CREDIT_COST`, default 10) **before** streaming starts. The deduction uses `referenceId = requestId` (a UUID made for this request).
 
@@ -557,10 +557,14 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | file | `PORT`, `MONGODB_URI` (`…/file`) | `8003` | |
 | ai | `PORT` | `8004` | |
 | | `FILE_SERVICE_URL` · `AUTH_SERVICE_URL` · `PROJECT_SERVICE_URL` | `http://localhost:8003` · `:8001` · `:8002` | `http://file:8003` · `http://auth:8001` · `http://project:8002` |
-| | `LLM_PROVIDER` | `openrouter`, or `mock` for a scripted model with no API key (development only) | `openrouter` |
-| | `OPENROUTER_API_KEY` | secret | secret |
-| | `OPENROUTER_BASE_URL` | optional; default `https://openrouter.ai/api/v1` | same |
-| | `LLM_MODEL` | `deepseek/deepseek-chat` (**open decision**) | same |
+| | `LLM_PROVIDER` | ordered, comma-separated provider list; default `omniroute,groq`. `mock` (alone) is a scripted model with no API key (development only). | `omniroute,groq` |
+| | `OMNIROUTE_BASE_URL` | the OmniRoute `/v1` URL; no default. Unset: OmniRoute is skipped with a startup warning. | same |
+| | `OMNIROUTE_API_KEY` | secret | secret |
+| | `OMNIROUTE_MODELS` | comma-separated, tried in order before any Groq model | same |
+| | `GROQ_API_KEY` | secret | secret |
+| | `GROQ_MODELS` | comma-separated, tried in order after OmniRoute; code default `openai/gpt-oss-120b` (`.env.example` and compose add `qwen/qwen3.8-27b`) | same |
+| | `GROQ_BASE_URL` | optional; default `https://api.groq.com/openai/v1` | same |
+| | `LLM_TIMEOUT_MS` | optional; default `120000`, per model call. A timeout skips the rest of that provider. | same |
 | | `AI_CREDIT_COST` · `AI_RECURSION_LIMIT` · `AI_MAX_MESSAGES` | `10` · `80` · `24` (messages kept in the model context during a run) | same |
 | | `INTERNAL_API_KEY` | same as auth | same |
 | terminal | `PORT` | `8005` | |
@@ -579,7 +583,7 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `VITE_FIREBASE_API_KEY` · `_AUTH_DOMAIN` · `_PROJECT_ID` · `_STORAGE_BUCKET` · `_MESSAGING_SENDER_ID` · `_APP_ID` | Firebase web config | same |
 | | `VITE_FIREBASE_AUTH_EMULATOR_URL` | optional, dev only (e.g. `http://127.0.0.1:9099`) | — |
 
-`docker compose --profile full` reads its secrets from a gitignored root `.env` (see the root `.env.example`): `INTERNAL_API_KEY`, `FIREBASE_SERVICE_ACCOUNT`, `OPENROUTER_API_KEY`, the Razorpay keys, optional Atlas URIs, `GATEWAY_PORT` and `CODENEXUS_NODE_ENV`. Service URLs are fixed to the compose service names.
+`docker compose --profile full` reads its secrets from a gitignored root `.env` (see the root `.env.example`): `INTERNAL_API_KEY`, `FIREBASE_SERVICE_ACCOUNT`, `LLM_PROVIDER` with the `OMNIROUTE_*` and `GROQ_*` settings, the Razorpay keys, optional Atlas URIs, `GATEWAY_PORT` and `CODENEXUS_NODE_ENV`. Service URLs are fixed to the compose service names.
 
 **Change:** the AI and terminal services get no `MONGODB_URI`, because neither has a model.
 

@@ -31,7 +31,7 @@
 **Accounts and keys**
 - Firebase project with the Google provider enabled. Note the web config and download a service account key, but **never commit it**.
 - MongoDB Atlas cluster with a DB user. Network access is your IP in dev.
-- OpenRouter API key (open decision D1: the model).
+- OmniRoute base URL, API key and model list, plus a Groq API key for the fallback (D1, decided).
 - Razorpay **test mode** key id and secret.
 - AWS account with an **IAM user** (not root keys) for Phase 11.
 - Docker installed. Node 24 LTS (Node 20 reached end-of-life in April 2026).
@@ -180,7 +180,7 @@
 
 **Backend (`services/ai`)**
 - [ ] Deps: `@langchain/core @langchain/langgraph @langchain/openai zod axios uuid`.
-- [ ] `utils/llm.js`: `new ChatOpenAI({ model: LLM_MODEL, apiKey: OPENROUTER_API_KEY, configuration: { baseURL: "https://openrouter.ai/api/v1" }, temperature: 0.2 })`. This is the one file to change if the provider changes.
+- [ ] `utils/llm.js`: one `ChatOpenAI` per model in `OMNIROUTE_MODELS`, then `GROQ_MODELS` (`configuration: { baseURL }`, `maxRetries: 0`, `timeout: LLM_TIMEOUT_MS`, `useResponsesApi: false`, no temperature), wrapped in `FallbackChatModel` so a failing model hands the step to the next one ([system-design.md §5.1](system-design.md#51-graph)). This is the one file to change if the provider changes. **Change:** more than one model, so one failing model doesn't end the run.
 - [ ] `utils/fetchFileApi.js`: axios calls to FILE_SERVICE_URL with `x-user-id` (createFolder, createFile, updateFile, deleteFile, getTree, getFile).
 - [ ] `graph/tools.js`: the six tools from [api-design.md §6.2](api-design.md#62-agent-tools-the-contract-between-the-llm-and-the-ai-service).
   - They take `{ projectId, userId }` through a closure.
@@ -264,7 +264,7 @@
 
 **Check**
 - `ls` shows the project files, and `node -v` works.
-- `env | grep -i -E 'mongo|razorpay|openrouter|internal'` prints **nothing**.
+- `env | grep -i -E 'mongo|razorpay|omniroute|groq|internal'` prints **nothing**.
 - An upgrade without a cookie is refused:
   ```bash
   curl -i -N -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
@@ -385,7 +385,7 @@ Region `ap-south-1`. Follow [system-design.md §10.2](system-design.md#102-aws-r
 - [ ] **ALB** `codenexus-alb` across both AZs with HTTP:80 → TG `codenexus-tg` (IP, port 8000, health check `/`). **Idle timeout 300 s** (**Change**).
 - [ ] **ElastiCache** Redis OSS `codenexus`: cache.t4g.micro with 1 replica, `redis-sg`, no in-transit encryption, no backups. Copy the primary endpoint.
 - [ ] **Atlas:** allow the task IPs in network access (see system-design §10.2, step 8).
-- [ ] **Secrets Manager:** `MONGODB_URI_*`, `FIREBASE_SERVICE_ACCOUNT`, `OPENROUTER_API_KEY`, `RAZORPAY_KEY_SECRET` and `INTERNAL_API_KEY`, referenced as `secrets` in the task definitions (**Change**). Grant `ecsTaskExecutionRole` `secretsmanager:GetSecretValue`.
+- [ ] **Secrets Manager:** `MONGODB_URI_*`, `FIREBASE_SERVICE_ACCOUNT`, `OMNIROUTE_API_KEY`, `GROQ_API_KEY`, `RAZORPAY_KEY_SECRET` and `INTERNAL_API_KEY`, referenced as `secrets` in the task definitions (**Change**). Grant `ecsTaskExecutionRole` `secretsmanager:GetSecretValue`.
 - [ ] **CloudWatch:** create the log groups `/ecs/<svc>-task` if ECS doesn't.
 - [ ] **ECS:**
   - Cluster `codenexus-backend` (Fargate).
