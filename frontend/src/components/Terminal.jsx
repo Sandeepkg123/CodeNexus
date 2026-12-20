@@ -24,11 +24,21 @@ const THEME = {
   white: "#e2e8f0",
 };
 
+// "connecting" (no socket) -> "starting" (socket up, waiting for terminal:ready) -> "ready".
+// If init fails (project not found, too many terminals) the server writes the reason
+// into the terminal in red and the status stays "starting", never a misleading green.
+const STATUS = {
+  connecting: { dot: "bg-amber-400 animate-pulse", label: "Connecting…" },
+  starting: { dot: "bg-amber-400", label: "Starting shell…" },
+  ready: { dot: "bg-emerald-400", label: "Terminal ready" },
+  offline: { dot: "bg-red-400", label: "Terminal disconnected" },
+};
+
 /** A shell in the project's workspace. Only projectId is sent: the server knows who you are. */
 export default function Terminal({ projectId }) {
   const containerRef = useRef(null);
   const terminalRef = useRef(null);
-  const [connected, setConnected] = useState(false);
+  const [status, setStatus] = useState("connecting");
   const [session, setSession] = useState(0); // bump to restart the shell
 
   useEffect(() => {
@@ -61,21 +71,23 @@ export default function Terminal({ projectId }) {
 
     const emitResize = () => socket.connected && socket.emit("terminal:resize", { cols: terminal.cols, rows: terminal.rows });
 
+    setStatus("connecting");
     socket.on("connect", () => {
-      setConnected(true);
+      setStatus("starting");
       safeFit();
       socket.emit("terminal:init", { projectId, cols: terminal.cols, rows: terminal.rows });
     });
     socket.on("terminal:data", (data) => terminal.write(data));
     socket.on("terminal:ready", () => {
+      setStatus("ready");
       safeFit();
       emitResize();
       // Don't steal focus from the chat box or the editor if the user is already typing there.
       const active = document.activeElement;
       if (!active || active === document.body || containerRef.current?.contains(active)) terminal.focus();
     });
-    socket.on("connect_error", () => setConnected(false));
-    socket.on("disconnect", () => setConnected(false));
+    socket.on("connect_error", () => setStatus("offline"));
+    socket.on("disconnect", () => setStatus("offline"));
 
     const input = terminal.onData((data) => socket.emit("terminal:write", data));
     const resized = terminal.onResize(() => emitResize());
@@ -101,8 +113,8 @@ export default function Terminal({ projectId }) {
       <div className="flex items-center justify-between border-b border-line bg-panel px-3 py-1.5">
         <div className="flex items-center gap-2 text-xs">
           <SquareTerminal className="h-4 w-4 text-muted" />
-          <span className={`h-2 w-2 rounded-full ${connected ? "bg-emerald-400" : "bg-red-400"}`} />
-          <span className="text-muted">{connected ? "Terminal connected" : "Terminal disconnected"}</span>
+          <span className={`h-2 w-2 rounded-full ${STATUS[status].dot}`} />
+          <span className="text-muted">{STATUS[status].label}</span>
         </div>
         <div className="flex items-center gap-0.5">
           <button
