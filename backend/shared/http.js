@@ -61,6 +61,17 @@ export function errorHandler(err, req, res, next) {
   res.status(status).json(code ? { message, code } : { message });
 }
 
+/**
+ * Interface to listen on. Services trust x-user-id, so in development they bind
+ * to localhost only; otherwise anyone on your Wi-Fi could call them directly
+ * (and, for the terminal, get a shell). Containers set NODE_ENV=production and
+ * listen on all interfaces so ECS Service Connect can reach them. Override with HOST.
+ */
+export function listenHost() {
+  if (process.env.HOST) return process.env.HOST;
+  return process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1";
+}
+
 /** Health route body: { success: true, service }. */
 export function health(service) {
   return (req, res) => res.json({ success: true, service });

@@ -3,7 +3,7 @@ import express from "express";
 import morgan from "morgan";
 
 import { connectDB } from "../../shared/db.js";
-import { errorHandler, notFound } from "../../shared/http.js";
+import { errorHandler, listenHost, notFound } from "../../shared/http.js";
 import projectRoutes from "./routes/project.routes.js";
 
 const PORT = Number(process.env.PORT) || 8002;
@@ -20,7 +20,7 @@ app.use(errorHandler);
 
 try {
   await connectDB();
-  app.listen(PORT, "0.0.0.0", () => console.log(`[project] listening on :${PORT}`));
+  app.listen(PORT, listenHost(), () => console.log(`[project] listening on :${PORT}`));
 } catch (err) {
   console.error(`[project] failed to start: ${err.message}`);
   process.exit(1);

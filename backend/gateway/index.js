@@ -9,6 +9,7 @@ import protect from "./middleware/protect.js";
 import { blockInternalRoutes, stripSpoofableHeaders } from "./middleware/security.js";
 import { proxyTo, proxyWithHeader } from "./lib/proxy.js";
 import { attachTerminalSocketProxy } from "./lib/terminalSocket.js";
+import { listenHost } from "../shared/http.js";
 
 const PORT = Number(process.env.PORT) || 8000;
 const FRONTEND_URLS = (process.env.FRONTEND_URL || "http://localhost:5173")
@@ -65,6 +66,6 @@ server.headersTimeout = 320_000;
 
 attachTerminalSocketProxy(server, { target: SERVICES.terminal, allowedOrigins: FRONTEND_URLS });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[gateway] listening on http://0.0.0.0:${PORT}`);
+server.listen(PORT, listenHost(), () => {
+  console.log(`[gateway] listening on http://${listenHost()}:${PORT}`);
 });

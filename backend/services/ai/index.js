@@ -2,7 +2,7 @@ import "dotenv/config";
 import express from "express";
 import morgan from "morgan";
 
-import { errorHandler, notFound } from "../../shared/http.js";
+import { errorHandler, listenHost, notFound } from "../../shared/http.js";
 import { LLM_MODEL, LLM_PROVIDER, llmConfigError } from "./utils/llm.js";
 import aiRoutes from "./routes/ai.routes.js";
 
@@ -19,7 +19,7 @@ app.use(notFound);
 app.use(errorHandler);
 
 // No MongoDB: this service has no models.
-const server = app.listen(PORT, "0.0.0.0", () => {
+const server = app.listen(PORT, listenHost(), () => {
   const problem = llmConfigError();
   console.log(`[ai] listening on :${PORT} (provider=${LLM_PROVIDER}, model=${LLM_PROVIDER === "mock" ? "mock" : LLM_MODEL})`);
   if (problem) console.warn(`[ai] WARNING: ${problem}. Chat requests will return 503.`);

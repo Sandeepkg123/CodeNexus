@@ -4,7 +4,7 @@ import cookieParser from "cookie-parser";
 import morgan from "morgan";
 
 import { connectDB } from "../../shared/db.js";
-import { errorHandler, notFound } from "../../shared/http.js";
+import { errorHandler, listenHost, notFound } from "../../shared/http.js";
 import authRoutes from "./routes/auth.routes.js";
 import internalRoutes from "./routes/internal.routes.js";
 
@@ -24,7 +24,7 @@ app.use(errorHandler);
 
 try {
   await connectDB();
-  app.listen(PORT, "0.0.0.0", () => console.log(`[auth] listening on :${PORT}`));
+  app.listen(PORT, listenHost(), () => console.log(`[auth] listening on :${PORT}`));
 } catch (err) {
   console.error(`[auth] failed to start: ${err.message}`);
   process.exit(1);
