@@ -106,7 +106,7 @@ code editor/
                             Preview, AIChat, ToolBadge, Terminal, BottomPanel, ...
 ```
 
-Each service is an Express app with `"type": "module"`, its own `.env`, and `"start": "node index.js"` plus `"dev": "nodemon index.js"`.
+Each service is an Express app with `"type": "module"`, its own `.env`, and `"start": "node index.js"` plus `"dev": "node --watch index.js"` (Node's built-in watcher instead of nodemon, so one less dependency). Shared dependencies (express, mongoose, ioredis…) are installed once in `backend/package.json`; Node resolves them upward, so every service uses the same mongoose.
 
 ## 4. Components
 
@@ -118,7 +118,7 @@ Each service is an Express app with `"type": "module"`, its own `.env`, and `"st
 | State | Redux Toolkit. `user.userData` (SessionUser), `project.currentProject`, project lists. |
 | HTTP | axios instance with `withCredentials: true`. `fetch` for SSE. |
 | Editor | `@monaco-editor/react`, with tabs and a Save button (calls `updateFile`) |
-| Preview | An iframe `srcdoc` built from the project's `index.html`, with the CSS and JS inlined. Has a full-screen toggle. |
+| Preview | An iframe `srcdoc` built from the project's `index.html`, with the CSS and JS inlined and unsaved editor changes included. Sandboxed with `allow-scripts` but **not** `allow-same-origin`, so previewed code can't read the app's cookies or storage; an injected in-memory `localStorage`/`sessionStorage` keeps apps that use storage working. Has refresh and full-screen. |
 | AI chat | `AIChat.jsx`: SSE reader, message list, `ToolBadge` pills, "AI is working…" |
 | Terminal | `@xterm/xterm`, `@xterm/addon-fit`, `socket.io-client` |
 | UI | lucide-react icons, `motion` (Framer Motion) animations, dark theme, responsive layout (mobile drawer and bottom tabs) |
@@ -331,7 +331,7 @@ sequenceDiagram
         T-->>B: connected
         B->>T: terminal:init {projectId, cols, rows}
         T->>F: GET /tree/:projectId (x-user-id from handshake)
-        T->>T: wipe + write files to WORKSPACE_ROOT/{projectId}
+        T->>T: sync files to WORKSPACE_ROOT/{projectId}, delete removed ones
         T->>T: pty.spawn(bash, cwd=workspace, env=allowlist)
         T-->>B: terminal:ready {cols, rows}
         B->>T: terminal:resize / terminal:write (keystrokes)
@@ -537,12 +537,18 @@ Every row compares an alternative (a simpler approach, or how an earlier version
 | 21 | Docker | `FROM node` (latest), no `.dockerignore` | `node:24-bookworm-slim` (plus `python3 make g++` for node-pty), `.dockerignore` | Builds that can't be reproduced. `.env` and keys baked into images. Node 20 reached end-of-life in April 2026. |
 | 22 | Secrets | Plain-text task env, root access keys, committed `serviceAccountKey.json` | Secrets Manager, an IAM user or role, base64 env var | Credential leaks |
 | 23 | Unused Mongo DBs | The ai and terminal services connect to `/ai` and `/terminal` | No connection | They have no models |
-| 24 | Terminal sync | Writes the tree on top of old files | Wipe, then write, inside the workspace with a path check | Files deleted in the editor would stay on disk. Prevents path traversal. |
+| 24 | Terminal sync | Writes the tree on top of old files | Manifest sync: write the tree, delete files removed since the last sync, keep `node_modules`; path, name and symlink checks | Files deleted in the editor would stay on disk. A full wipe (the original plan) also deleted `node_modules` on every open. Prevents path traversal. |
 | 25 | File names | No duplicate check. `split(".").pop()` for the extension. | A unique partial index and correct extension parsing | Duplicate `index.html` files. `Dockerfile` would get the wrong extension. |
 | 26 | Project delete | Files left orphaned | Cascade a soft delete through the file service | Storage leak |
 | 27 | Folder delete | Only the folder is marked | All descendants are marked | Orphaned children |
 | 28 | Project cache | No TTL, and starring clears one key | 1 h TTL, and both keys are cleared on every write | Stale lists |
 | 29 | Common mistakes | Missing `await verifyIdToken`, cache returned unparsed, `toString` without `()` in `buildTree`, `userId` undefined in toggleStar and delete | Each one is avoided | Each one is a correctness bug |
+| 30 | Docker images | Unpinned base image, `npm install`, root user, `npm start` | `node:24-bookworm-slim`, `npm ci --omit=dev`, `USER node`, `backend/.dockerignore`, `CMD ["node", "index.js"]`; compose profile `full` | Reproducible builds, no `.env` in any layer, and SIGTERM reaches Node |
+| 31 | Bind address | Every service listens on all interfaces | `127.0.0.1` in development, `0.0.0.0` in production; `HOST` overrides | Internal services (which trust `x-user-id`) aren't reachable from the LAN during development |
+| 32 | Running without credentials | Needs Firebase, OpenRouter and Razorpay keys from the start | `LLM_PROVIDER=mock` (a scripted model) and the Firebase Auth emulator, both development only and refused in production; 503 `AI_NOT_CONFIGURED` / `PAYMENTS_NOT_CONFIGURED` when keys are missing | The whole app can be built and tested before keys exist |
+| 33 | AI payloads | Tool results and SSE events echo full file content | Summaries without `content`; the client re-fetches open files | Smaller model context and stream |
+| 34 | Preview | `srcdoc` iframe | Sandboxed without `allow-same-origin`, plus an in-memory storage shim | Previewed code can't read the app's session or storage |
+| 35 | Dev watcher | `nodemon` | `node --watch` | Built into Node, one less dependency |
 
 ## 13. Open decisions
 
