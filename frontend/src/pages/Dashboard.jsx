@@ -16,7 +16,6 @@ import {
   getStarredProjects,
   toggleStar,
 } from "../features/project.js";
-import { createRootFolder } from "../features/file.js";
 import { errorMessage } from "../utils/axios.js";
 import { removeProject, setProjects, setStarredProjects, upsertProject } from "../redux/projectSlice.js";
 
@@ -81,8 +80,8 @@ export default function Dashboard() {
   }, [tab, projects, starredProjects, search]);
 
   async function handleCreate({ name, description }) {
+    // The project service creates the root folder too; ProjectPage still creates it if it's missing.
     const project = await createProject({ name, description });
-    await createRootFolder({ projectId: project._id, name: project.name });
     dispatch(upsertProject(project));
     setShowNew(false);
     toast.success("Project created");
