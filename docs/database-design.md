@@ -139,15 +139,18 @@ const creditTransactionSchema = new mongoose.Schema({
 creditTransactionSchema.index({ userId: 1, reason: 1, referenceId: 1 }, { unique: true });
 ```
 
+Every change runs in **one MongoDB transaction** (`session.withTransaction`, `{ session }` on every write), so the ledger row and the balance commit together or not at all:
 - **Add:**
   1. Insert the ledger row first.
-  2. If it fails with error 11000 (duplicate key), skip the `$inc`; this is a retry.
-  3. Otherwise run the `$inc` and write `balanceAfter`.
+  2. Run the `$inc`, then write `balanceAfter`.
+  3. A duplicate key (error 11000) on the insert aborts the transaction: this is a retry. Return the current balance with `alreadyApplied: true`.
 - **Deduct** (idempotent too, on `referenceId = requestId`):
-  1. Insert the ledger row first. A duplicate key means this request was already charged: return the current balance with `alreadyApplied: true`.
+  1. Insert the ledger row first. A duplicate key means this request was already charged: return the current balance with `alreadyApplied: true`, even if the balance is now too low.
   2. Run the conditional `$inc` (`credits: { $gte: amount }`).
-  3. If it matches nothing, delete the ledger row again and return `402 INSUFFICIENT_CREDITS` (or `404` for an unknown user). Otherwise write `balanceAfter`.
-- A process crash between these steps can leave the ledger and the balance out of step. Replica-set transactions (`session.withTransaction`) close that gap and are optional. Atlas M0 supports them.
+  3. If it matches nothing, abort (the ledger row goes with it) and return `402 INSUFFICIENT_CREDITS` (or `404` for an unknown user). Otherwise write `balanceAfter`.
+- The Redis session refresh runs after the commit; the `alreadyApplied` answer refreshes too, so a retry repairs a cache missed by a crash after the commit.
+- **Transactions are required, so MongoDB must be a replica set.** Atlas (M0 included) always is. The local compose `mongo` runs as the single-node replica set `rs0`, whose member is `localhost:27017`, so local URIs end in `?directConnection=true`.
+- Before transactions, a crash or error between the insert and the `$inc` left a ledger row without the balance change. The retry then hit 11000 and answered `alreadyApplied`, so the credits were lost for good.
 
 ### 2.3 `Project` (project DB → `projects`)
 
@@ -256,6 +259,7 @@ const paymentSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 paymentSchema.index({ userId: 1, createdAt: -1 });
+paymentSchema.index({ status: 1, creditsAppliedAt: 1, updatedAt: 1 }); // reconcile job queue
 ```
 
 State machine
@@ -266,10 +270,15 @@ stateDiagram-v2
     created --> failed: invalid signature
     failed --> paid: later valid verify / webhook
     paid --> paid: credits retry until creditsAppliedAt set
+    created --> paid: reconcile job (Razorpay says the order is paid)
 ```
 
 - `amount` and `credits` are **copied** from `PLANS` when the order is created. A later price change doesn't affect orders that already exist.
 - `razorpayOrderId` is unique, so one order maps to one Payment.
+- **Reconcile job** (`services/payment/lib/reconcile.js`): once at startup, then every 60 s. Runs never overlap, and each pass takes at most 20 payments, oldest `updatedAt` first.
+  1. Unverified orders: `status` `created` or `failed`, `creditsAppliedAt: null`, `createdAt` 2 minutes to 48 hours ago. It calls `razorpay.orders.fetch`. If the order is `paid`, it takes the `captured` payment from `orders.fetchPayments`, checks that its amount equals `amount`, and sets `status: "paid"` and `razorpayPaymentId` (conditional on `created`/`failed`). Then it credits as in step 2. It skips this pass when Razorpay isn't configured. This recovers a tab closed before `/verify` ran.
+  2. Credits pending: `status: "paid"`, `creditsAppliedAt: null`, `updatedAt` older than 30 s (a running verify is left alone). It calls auth `/internal/credits/add` (idempotent on the payment `_id`), then sets `creditsAppliedAt` with a conditional update.
+  - Each payment it checks, and each failed grant, gets `updatedAt = now` (without other changes), which moves it to the back of the queue. A few stuck payments can't starve the rest. One failure is logged and the batch goes on.
 - `credits` is required. Without it Mongoose rejects the document, and `/create` returns 500.
 
 ---

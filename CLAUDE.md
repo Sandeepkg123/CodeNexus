@@ -74,7 +74,7 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
   - The gateway answers 404 for any `/internal` path.
   - Service-to-service calls go straight to the service URL env vars, never through the gateway.
 - **Credits:**
-  - Change them only through auth's `/internal/credits/{deduct,add}`, using atomic `$inc`.
+  - Change them only through auth's `/internal/credits/{deduct,add}`, using atomic `$inc` in one MongoDB transaction with the ledger row (so Mongo must be a replica set; local URIs need `?directConnection=true`).
   - Adds are idempotent on `referenceId`.
   - After a change, refresh every session in `userSessions:<userId>` with get, merge, then `SET … KEEPTTL`.
 - **Redis:** values are JSON strings, so always `JSON.parse` on read. Key names are exactly those in database-design §3.

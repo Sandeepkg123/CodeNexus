@@ -187,7 +187,7 @@ User.findOneAndUpdate(
 - `401` for a bad key
 
 Side effects
-- **Change (P0):** write a ledger entry `{ delta: -amount, reason: "ai_request", referenceId }`.
+- **Change (P0):** write a ledger entry `{ delta: -amount, reason: "ai_request", referenceId }` in the **same MongoDB transaction** as the `$inc` ([database-design §2.2](database-design.md#22-credittransaction-auth-db--credittransactions-p0-change)). It makes the call idempotent: a repeated `referenceId` returns `200 { "credits": 80, "alreadyApplied": true }`, even if the balance is now too low.
 - Refresh the credits in **every** session listed in `userSessions:<userId>`: `GET`, parse, set `credits`, then `SET … KEEPTTL`. Remove ids whose session key is gone.
 - **Change:** rebuilding the session JSON from a document selected with only `credits` would wipe `name`, `email` and `avatar`, and reset the TTL.
 
@@ -195,9 +195,10 @@ Side effects
 
 Body: `{ "userId": "…", "credits": 500, "reason": "payment" | "refund", "referenceId": "<payment _id | chat request uuid>" }`
 
-- **Idempotent on `referenceId`** (**Change**, through the ledger's unique index). A repeat call returns the current balance without adding again.
+- **Idempotent on `referenceId`** (**Change**, through the ledger's unique index). A repeat call returns `200 { "credits": 590, "alreadyApplied": true }` without adding again.
+- The ledger row and the `$inc` commit in **one transaction**. Before, a failure between the two writes left a ledger row without the credits, and the retry answered `alreadyApplied`, so the credits were lost.
 - `$inc: { credits: +credits }`. `user.credits = user.credits + credits; save()` could lose updates when requests race.
-- Refreshes sessions exactly as in §3.3.
+- Refreshes sessions exactly as in §3.3, after the commit. An `alreadyApplied` answer refreshes them too.
 - `200 { "credits": 590 }`
 - `404 { message: "User not found" }`
 - `400` / `401`
@@ -496,7 +497,8 @@ Request: the Razorpay Checkout handler's `response`, passed on unchanged:
    - If it is `paid` but `creditsAppliedAt` is still null → go straight to step 5. Calling verify again is a safe retry.
 5. Call the auth service `/internal/credits/add { userId: payment.userId, credits: payment.credits, reason: "payment", referenceId: payment._id }`. The call is idempotent.
    - On success: set `creditsAppliedAt = now` and return `200 { message: "Payment verified", credits }`.
-   - On failure: return `502 { message: "Payment received. Credits will be added shortly.", code: "CREDITS_PENDING" }`. The payment stays `paid` and can be retried.
+   - On failure: return `502 { message: "Payment received. Credits will be added shortly.", code: "CREDITS_PENDING" }`. The payment stays `paid` with `creditsAppliedAt: null`.
+   - **Change:** the payment service's reconcile job retries the grant within about a minute ([database-design §2.5](database-design.md#25-payment-payment-db--payments)). The Plan page says so and polls `/api/me` every 10 s for up to 2 minutes. Calling verify again is also safe.
 
 On the frontend: load `https://checkout.razorpay.com/v1/checkout.js` from `index.html`, then:
 ```js
@@ -516,6 +518,7 @@ new window.Razorpay({
 
 - No `protect`, and the gateway sends no `x-user-id`. It needs the raw body (`express.raw`) to check `X-Razorpay-Signature` against `RAZORPAY_WEBHOOK_SECRET`.
 - On `payment.captured` it runs the same steps 4–5 for the order. Doing so recovers payments whose browser closed before `/verify` ran.
+- Without the webhook, the reconcile job covers that case: every minute it asks Razorpay about `created` or `failed` orders that are 2 minutes to 48 hours old, and credits the ones that are paid.
 
 ---
 
@@ -548,7 +551,7 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `AUTH_SERVICE` · `PROJECT_SERVICE` · `FILE_SERVICE` · `AI_SERVICE` · `TERMINAL_SERVICE` · `PAYMENT_SERVICE` | `http://localhost:8001` … `:8006` | `http://auth:8001` · `http://project:8002` · `http://file:8003` · `http://ai:8004` · `http://terminal:8005` · `http://payment:8006` |
 | auth | `PORT` | `8001` | `8001` |
 | | `NODE_ENV` | `development` | `production` (switches the cookie options) |
-| | `MONGODB_URI` | `…/auth` | Atlas URI `…/auth` |
+| | `MONGODB_URI` | `mongodb://localhost:27017/auth?directConnection=true` (the local Mongo is a single-node replica set; credit changes use transactions) | Atlas URI `…/auth` |
 | | `REDIS_URL` | as gateway | as gateway |
 | | `FIREBASE_SERVICE_ACCOUNT` | base64 of the service-account JSON (**Change:** never a committed `serviceAccountKey.json`) | from Secrets Manager |
 | | `INTERNAL_API_KEY` | random 32+ bytes | from Secrets Manager |
