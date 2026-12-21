@@ -101,6 +101,15 @@ export async function chat(req, res) {
   let wroteFiles = false;
   let finalMessage = "";
 
+  /** Give the credits back if no file was changed. Returns whether the refund went through. */
+  async function refundUnused() {
+    if (wroteFiles) return false;
+    const balance = await refundCredits({ userId, amount: AI_CREDIT_COST, referenceId: requestId });
+    if (balance === null) return false;
+    credits = balance;
+    return true;
+  }
+
   try {
     sendEvent(res, "start", { success: true, message: "AI started", requestId });
 
@@ -136,7 +145,23 @@ export async function chat(req, res) {
     }
 
     if (!disconnected) {
-      sendEvent(res, "done", { success: true, message: "done", finalMessage, credits });
+      if (!finalMessage && !wroteFiles) {
+        // Nothing said and nothing written (e.g. the model kept sending unreadable
+        // tool calls). Don't charge for it, and don't end in a silent "done".
+        console.warn(`[ai] request ${requestId} produced no answer and no file changes`);
+        const refunded = await refundUnused();
+        sendEvent(res, "error", {
+          success: false,
+          code: "AI_EMPTY",
+          message: refunded
+            ? "The AI finished without an answer. Your credits were refunded. Please try again."
+            : "The AI finished without an answer. Please try again.",
+          refunded,
+          credits,
+        });
+      } else {
+        sendEvent(res, "done", { success: true, message: "done", finalMessage, credits });
+      }
     }
   } catch (err) {
     if (disconnected || abort.signal.aborted) {
@@ -148,14 +173,7 @@ export async function chat(req, res) {
     console.error(`[ai] request ${requestId} failed:`, stepLimit ? "step limit reached" : err);
 
     // Refund when the run failed before changing any file. Otherwise the request counts as used.
-    let refunded = false;
-    if (!wroteFiles) {
-      const balance = await refundCredits({ userId, amount: AI_CREDIT_COST, referenceId: requestId });
-      if (balance !== null) {
-        credits = balance;
-        refunded = true;
-      }
-    }
+    const refunded = await refundUnused();
 
     sendEvent(res, "error", {
       success: false,
