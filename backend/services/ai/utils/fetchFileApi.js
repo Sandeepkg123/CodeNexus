@@ -42,7 +42,17 @@ export const createFile = ({ projectId, parentId, name, content, language, userI
     http.post("/create-file", { projectId, parentId, name, content, language }, { headers: headers(userId) })
   );
 
-export const updateFile = ({ id, name, content, userId }) =>
-  call(http.post(`/update/${id}`, { name, content }, { headers: headers(userId) }));
+/**
+ * baseUpdatedAt (optional) is the updatedAt of the version the change is based
+ * on. The file service rejects a stale save with 409 { code: "FILE_CHANGED" }.
+ */
+export const updateFile = ({ id, name, content, baseUpdatedAt, userId }) =>
+  call(
+    http.post(
+      `/update/${id}`,
+      { name, content, ...(baseUpdatedAt !== undefined && baseUpdatedAt !== null ? { baseUpdatedAt } : {}) },
+      { headers: headers(userId) }
+    )
+  );
 
 export const deleteFile = ({ id, userId }) => call(http.delete(`/${id}`, { headers: headers(userId) }));
