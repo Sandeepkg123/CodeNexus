@@ -19,5 +19,7 @@ const paymentSchema = new mongoose.Schema(
 );
 
 paymentSchema.index({ userId: 1, createdAt: -1 });
+// The reconcile job's queue (lib/reconcile.js): uncredited payments by status, oldest updatedAt first.
+paymentSchema.index({ status: 1, creditsAppliedAt: 1, updatedAt: 1 });
 
 export default mongoose.model("Payment", paymentSchema);

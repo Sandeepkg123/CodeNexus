@@ -104,6 +104,8 @@ export async function verifyPayment(req, res, next) {
     try {
       credits = await addCredits({ userId: payment.userId, credits: payment.credits, paymentId: payment._id });
     } catch (err) {
+      // The payment stays paid with creditsAppliedAt null; the reconcile job
+      // (lib/reconcile.js) retries the grant within a minute.
       console.error(
         `[payment] credits pending for payment ${payment._id}: ${err.response?.data?.message || err.message}`
       );
