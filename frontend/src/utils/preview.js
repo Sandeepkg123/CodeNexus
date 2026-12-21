@@ -41,6 +41,13 @@ const attr = (tag, name) => tag.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']+
 // The iframe is sandboxed without allow-same-origin, so touching localStorage
 // or sessionStorage throws a SecurityError. Swap in in-memory versions so apps
 // like a todo list still run. Data lasts until the preview reloads.
+//
+// It also applies stylesheet updates from the IDE (Preview.jsx), so editing a CSS file
+// restyles the running page instead of reloading it. Only messages from the parent window
+// with exactly this shape are used: { type: CSS_MESSAGE, styles: [{ index, file, css }] }.
+// index is the position among the inlined <style data-file> blocks; file must match too.
+export const CSS_MESSAGE = "codenexus-preview:css";
+
 const STORAGE_SHIM = `<script>(function () {
   function memoryStorage() {
     var data = Object.create(null);
@@ -57,6 +64,16 @@ const STORAGE_SHIM = `<script>(function () {
     try { window[name].getItem("__probe__"); }
     catch (e) { try { Object.defineProperty(window, name, { value: memoryStorage(), configurable: true }); } catch (e2) {} }
   });
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (e.source !== window.parent || !d || d.type !== "${CSS_MESSAGE}" || !Array.isArray(d.styles) || d.styles.length > 500) return;
+    var nodes = document.querySelectorAll("style[data-file]");
+    d.styles.forEach(function (s) {
+      if (!s || typeof s.index !== "number" || typeof s.file !== "string" || typeof s.css !== "string") return;
+      var node = nodes[s.index];
+      if (node && node.getAttribute("data-file") === s.file) node.textContent = "\\n" + s.css + "\\n";
+    });
+  });
 })();</script>`;
 
 function injectFirst(html, snippet) {
@@ -65,7 +82,11 @@ function injectFirst(html, snippet) {
   return snippet + html;
 }
 
-/** Returns { html } or { error } describing why there is nothing to preview. */
+/**
+ * Returns { html, skeleton, styles, files } or { error, files } describing why there is nothing to preview.
+ * styles: the inlined stylesheets in document order, [{ file, css }]. skeleton: html without their text,
+ * so two builds with the same skeleton differ only in CSS, which can be pushed into the running page.
+ */
 export function buildPreview(tree, overrides) {
   const files = flattenFiles(tree, overrides);
   const indexPath = files.has("index.html")
@@ -76,12 +97,16 @@ export function buildPreview(tree, overrides) {
   const baseDir = indexPath.includes("/") ? indexPath.slice(0, indexPath.lastIndexOf("/")) : "";
   let html = files.get(indexPath);
 
-  // <link rel="stylesheet" href="style.css"> -> <style>…</style>
+  // <link rel="stylesheet" href="style.css"> -> <style>…</style>, through a placeholder (see below).
+  const styles = [];
+  const token = `\u0000vx-style-${Math.random().toString(36).slice(2)}-`;
   html = html.replace(/<link\b[^>]*>/gi, (tag) => {
     const href = attr(tag, "href");
     if (!/rel\s*=\s*["']?stylesheet/i.test(tag) || !href || isExternal(href)) return tag;
     const css = files.get(resolve(baseDir, href));
-    return css === undefined ? tag : `<style data-file="${href}">\n${css}\n</style>`;
+    if (css === undefined) return tag;
+    styles.push({ file: href, css });
+    return `${token}${styles.length - 1}\u0000`;
   });
 
   // <script src="script.js"></script> -> <script>…</script>
@@ -92,5 +117,9 @@ export function buildPreview(tree, overrides) {
     return `<script${before}${after} data-file="${src}">\n${js.replace(/<\/script/gi, "<\\/script")}\n</script>`;
   });
 
-  return { html: injectFirst(html, STORAGE_SHIM), files };
+  const withShim = injectFirst(html, STORAGE_SHIM);
+  const placeholder = new RegExp(`${token}(\\d+)\u0000`, "g");
+  const skeleton = withShim.replace(placeholder, (_, i) => `<style data-file="${styles[i].file}"></style>`);
+  const full = withShim.replace(placeholder, (_, i) => `<style data-file="${styles[i].file}">\n${styles[i].css}\n</style>`);
+  return { html: full, skeleton, styles, files };
 }

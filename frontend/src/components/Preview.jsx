@@ -1,13 +1,58 @@
-import { useMemo, useState } from "react";
-import { Eye, Maximize2, Minimize2, RefreshCw, SquareTerminal } from "lucide-react";
-import { buildPreview, isBundledProject } from "../utils/preview.js";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Eye, Maximize2, Minimize2, RefreshCw, Save, SquareTerminal, Zap } from "lucide-react";
+import { CSS_MESSAGE, buildPreview, isBundledProject } from "../utils/preview.js";
 
-/** iframe preview of index.html with its CSS/JS inlined. Unsaved editor changes are included. */
-export default function Preview({ tree, overrides }) {
-  const [reloadKey, setReloadKey] = useState(0);
+/**
+ * iframe preview of index.html with its CSS/JS inlined. input = { tree, overrides } (overrides: unsaved
+ * editor text by file id) is a snapshot that ProjectPage refreshes 500 ms after typing stops, or only on
+ * save when updateOnSave is on. When only stylesheets changed, the new CSS is posted into the running
+ * page (see the shim in utils/preview.js) instead of reloading it, so the app's state survives.
+ * onRefresh takes a fresh snapshot (the Reload button).
+ */
+export default function Preview({ input, updateOnSave, onToggleUpdateOnSave, onRefresh }) {
   const [fullscreen, setFullscreen] = useState(false);
-  const result = useMemo(() => buildPreview(tree, overrides), [tree, overrides]);
+  const result = useMemo(() => buildPreview(input.tree, input.overrides), [input]);
   const bundled = result.files && isBundledProject(result.files);
+  const html = bundled ? null : result.html ?? null;
+
+  // doc: the document given to the iframe; key remounts it (Reload). shown: what the page displays now,
+  // the loaded document plus any CSS pushed since. loads: load events since doc was set; only the first
+  // is our document (a later one means the page navigated or reloaded itself), so only then can CSS be pushed.
+  const [doc, setDoc] = useState(() => ({ html, key: 0 }));
+  const shown = useRef(html ? result : null);
+  const loads = useRef(0);
+  const iframeRef = useRef(null);
+
+  useEffect(() => {
+    if (!html) {
+      shown.current = null;
+      setDoc((d) => (d.html === null ? d : { html: null, key: d.key }));
+      return;
+    }
+    const current = shown.current;
+    if (current?.html === html) return;
+    const frame = iframeRef.current?.contentWindow;
+    if (frame && loads.current === 1 && current && current.skeleton === result.skeleton && current.styles.length === result.styles.length) {
+      const styles = result.styles
+        .map((s, index) => ({ index, file: s.file, css: s.css }))
+        .filter((s) => s.css !== current.styles[s.index].css);
+      // "*": the sandboxed page has an opaque origin. The shim checks the sender and the message shape.
+      frame.postMessage({ type: CSS_MESSAGE, styles }, "*");
+      shown.current = result;
+      return;
+    }
+    shown.current = result;
+    loads.current = 0;
+    setDoc((d) => ({ html, key: d.key }));
+  }, [html, result]);
+
+  // Remount the iframe, and let the effect above load the freshest build into it.
+  function reload() {
+    onRefresh?.();
+    loads.current = 0;
+    shown.current = null;
+    setDoc((d) => ({ html: d.html, key: d.key + 1 }));
+  }
 
   let body;
   if (bundled) {
@@ -32,9 +77,13 @@ export default function Preview({ tree, overrides }) {
   } else {
     body = (
       <iframe
-        key={reloadKey}
+        ref={iframeRef}
+        key={doc.key}
         title="Preview"
-        srcDoc={result.html}
+        srcDoc={doc.html ?? html}
+        onLoad={() => {
+          loads.current += 1;
+        }}
         // No allow-same-origin: previewed code can't read the app's cookies or storage.
         sandbox="allow-scripts allow-modals allow-forms allow-popups"
         className="h-full w-full bg-white"
@@ -42,6 +91,7 @@ export default function Preview({ tree, overrides }) {
     );
   }
 
+  const ModeIcon = updateOnSave ? Save : Zap;
   return (
     <div className={fullscreen ? "fixed inset-0 z-50 flex flex-col bg-canvas" : "flex h-full flex-col bg-canvas"}>
       <div className="flex items-center justify-between border-b border-line bg-panel px-3 py-1.5">
@@ -49,7 +99,22 @@ export default function Preview({ tree, overrides }) {
           <Eye className="h-4 w-4" /> Preview
         </span>
         <div className="flex items-center gap-0.5">
-          <button onClick={() => setReloadKey((k) => k + 1)} title="Reload" className="rounded p-1.5 text-muted hover:bg-panel-2 hover:text-white">
+          <button
+            role="switch"
+            aria-checked={updateOnSave}
+            aria-label="Update the preview only on save"
+            onClick={onToggleUpdateOnSave}
+            title={
+              updateOnSave
+                ? "Updates when you save (Ctrl+S) or files change. Click to update while you type."
+                : "Updates while you type. Click to update only when you save (Ctrl+S)."
+            }
+            className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] text-muted hover:bg-panel-2 hover:text-white"
+          >
+            <ModeIcon className={`h-3.5 w-3.5 ${updateOnSave ? "" : "text-amber-300"}`} />
+            {updateOnSave ? "On save" : "Live"}
+          </button>
+          <button onClick={reload} title="Reload" className="rounded p-1.5 text-muted hover:bg-panel-2 hover:text-white">
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
           <button

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Bot, Code2, Coins, Columns2, Eye, Files, PanelBottom, PanelLeft, PanelRight, SquareTerminal } from "lucide-react";
@@ -37,11 +37,39 @@ function collectIds(node, out = new Set()) {
 // Save a dirty tab this long after the last keystroke.
 const AUTOSAVE_MS = 1000;
 
+// Rebuild the preview this long after typing stops (unless it updates only on save).
+const PREVIEW_DEBOUNCE_MS = 500;
+const PREVIEW_ON_SAVE_KEY = "codenexus:previewOnSave";
+const EMPTY_PREVIEW = { tree: [], overrides: {} };
+
+function readFlag(key, fallback) {
+  try {
+    const value = localStorage.getItem(key);
+    return value === null ? fallback : value === "1";
+  } catch {
+    return fallback;
+  }
+}
+function writeFlag(key, value) {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // Storage is full or blocked: the setting lasts for this visit only.
+  }
+}
+
 // rev changes whenever a tab's text is replaced from the server, so its Monaco model gets refreshed.
 let lastRev = 0;
 const nextRev = () => ++lastRev;
 
 const isDirty = (tab) => tab.content !== tab.savedContent;
+
+/** Unsaved editor text by file id, which the preview shows in place of the saved content. */
+function overridesOf(tabs) {
+  const out = {};
+  for (const t of tabs) if (isDirty(t) && !t.deleted) out[t.id] = t.content;
+  return out;
+}
 const isNewer = (a, b) => Boolean(a && b) && Date.parse(a) > Date.parse(b);
 
 /**
@@ -149,8 +177,7 @@ export default function ProjectPage() {
   tabsRef.current = tabs;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
-  const treeRef = useRef(tree);
-  treeRef.current = tree;
+  const treeRef = useRef(tree); // set by applyTree, together with the state
   // The load effect below must re-run only for a new project: its cleanup saves and frees models.
   const navigateRef = useRef(navigate);
   navigateRef.current = navigate;
@@ -202,12 +229,40 @@ export default function ProjectPage() {
   // Bumped after every file change, so the terminal re-syncs its copy of the project.
   const [filesVersion, setFilesVersion] = useState(0);
 
+  // Preview input: a snapshot of the tree and the unsaved text, taken 500 ms after the last change, or
+  // only on save (Ctrl+S, the Save button) and when files change outside the editor when previewOnSave is on.
+  const [previewOnSave, setPreviewOnSave] = useState(() => readFlag(PREVIEW_ON_SAVE_KEY, false));
+  const previewOnSaveRef = useRef(previewOnSave);
+  const [previewInput, setPreviewInput] = useState(EMPTY_PREVIEW);
+  const previewTimer = useRef(0);
+  const refreshPreview = useCallback(() => {
+    clearTimeout(previewTimer.current);
+    previewTimer.current = 0;
+    setPreviewInput({ tree: treeRef.current, overrides: overridesOf(tabsRef.current) });
+  }, []);
+  const togglePreviewOnSave = useCallback(() => {
+    const next = !previewOnSaveRef.current;
+    previewOnSaveRef.current = next;
+    writeFlag(PREVIEW_ON_SAVE_KEY, next);
+    setPreviewOnSave(next);
+    refreshPreview();
+  }, [refreshPreview]);
+  useEffect(() => () => clearTimeout(previewTimer.current), []);
+
+  // Every tree change goes through here, so treeRef is current at once (a preview snapshot may follow).
+  const applyTree = useCallback((updater) => {
+    treeRef.current = typeof updater === "function" ? updater(treeRef.current) : updater;
+    setTree(treeRef.current);
+  }, []);
+
   const reloadTree = useCallback(async () => {
     const next = await getTree(projectId);
-    setTree(next);
+    applyTree(next);
     setFilesVersion((v) => v + 1);
+    // Files changed outside the editor (the AI, create, rename, delete): show it in either preview mode.
+    if (previewOnSaveRef.current) refreshPreview();
     return next;
-  }, [projectId]);
+  }, [projectId, applyTree, refreshPreview]);
 
   // Load the project and its tree; create the root folder if it's missing.
   useEffect(() => {
@@ -225,7 +280,10 @@ export default function ProjectPage() {
           await createRootFolder({ projectId, name: p.name });
           t = await getTree(projectId);
         }
-        if (!cancelled) setTree(t);
+        if (!cancelled) {
+          applyTree(t);
+          refreshPreview();
+        }
       } catch (err) {
         if (cancelled) return;
         toast.error(err.response?.status === 404 ? "Project not found" : errorMessage(err, "Could not open the project"));
@@ -244,7 +302,7 @@ export default function ProjectPage() {
       modelRevs.current.clear();
       dispatch(setCurrentProject(null));
     };
-  }, [projectId, dispatch, applyTabs, clearAutosave, modelFor]);
+  }, [projectId, dispatch, applyTabs, applyTree, refreshPreview, clearAutosave, modelFor]);
 
   // Keep Monaco models in step with the tabs: dispose the models of closed tabs, and give a model
   // fresh text when its tab was (re)loaded from the server. This runs after CodeEditor has switched
@@ -358,7 +416,7 @@ export default function ProjectPage() {
                 : t
             )
           );
-          setTree((prev) => patchTreeContent(prev, id, content));
+          applyTree((prev) => patchTreeContent(prev, id, content));
           setFilesVersion((v) => v + 1);
           // The user kept typing during the request: save the rest after the next pause.
           const after = tabsRef.current.find((t) => t.id === id);
@@ -397,19 +455,21 @@ export default function ProjectPage() {
       savesInFlight.current.set(id, request);
       return request.then((ok) => (retry ? saveTabRef.current(id, { retried: true }) : ok));
     },
-    [applyTabs, patchTab, clearAutosave, scheduleAutosave]
+    [applyTabs, applyTree, patchTab, clearAutosave, scheduleAutosave]
   );
   saveTabRef.current = saveTab;
 
   // Ctrl+S and the Save button: explain why a tab that needs a decision doesn't save.
   const manualSave = useCallback(
     (id) => {
+      // An explicit save always updates the preview, which is all that "update on save" waits for.
+      if (previewOnSaveRef.current) refreshPreview();
       const tab = tabsRef.current.find((t) => t.id === id);
       if (tab?.deleted) return toast("This file was deleted. Use \"Save as new file\" to keep your changes.", { id: "save-hint" });
       if (tab?.conflict) return toast("This file changed elsewhere. Choose \"Reload theirs\" or \"Keep mine\".", { id: "save-hint" });
       saveTab(id);
     },
-    [saveTab]
+    [saveTab, refreshPreview]
   );
 
   // Closing or reloading the browser tab with unsaved edits asks first. Reads the ref, which
@@ -597,12 +657,12 @@ export default function ProjectPage() {
     }
   }
 
-  // Unsaved editor changes show up in the preview immediately.
-  const overrides = useMemo(() => {
-    const out = {};
-    for (const t of tabs) if (isDirty(t) && !t.deleted) out[t.id] = t.content;
-    return out;
-  }, [tabs]);
+  // Live preview: rebuild 500 ms after the last change to the text or the files.
+  useEffect(() => {
+    if (previewOnSaveRef.current) return;
+    clearTimeout(previewTimer.current);
+    previewTimer.current = setTimeout(refreshPreview, PREVIEW_DEBOUNCE_MS);
+  }, [tree, tabs, refreshPreview]);
 
   // For the chat: open a file by id (its badges and changes card), and name a file for its status line.
   const openFileById = useCallback((id) => openFile({ _id: id }), [openFile]);
@@ -645,7 +705,9 @@ export default function ProjectPage() {
       </div>
     </>
   );
-  const preview = <Preview tree={tree} overrides={overrides} />;
+  const preview = (
+    <Preview input={previewInput} updateOnSave={previewOnSave} onToggleUpdateOnSave={togglePreviewOnSave} onRefresh={refreshPreview} />
+  );
   const chat = (
     <AIChat
       projectId={projectId}
