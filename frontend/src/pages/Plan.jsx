@@ -83,6 +83,25 @@ async function verifyWithRetry(response, attempts = 4) {
   }
 }
 
+const POLL_EVERY_MS = 10_000;
+const POLL_FOR_MS = 4 * 60_000; // the reconcile job picks up an unverified order 2–3 min after it was created
+
+/**
+ * After CREDITS_PENDING or a lost verify response, the payment service's
+ * reconcile job adds the credits within about a minute. Poll /api/me (checking
+ * once right away) until the balance is above the one from before checkout.
+ * Resolves true when the credits arrived, false after POLL_FOR_MS.
+ */
+async function waitForCredits(refreshUser, before) {
+  const deadline = Date.now() + POLL_FOR_MS;
+  for (;;) {
+    const user = await refreshUser();
+    if (Number.isFinite(user?.credits) && user.credits > before) return true;
+    if (Date.now() + POLL_EVERY_MS > deadline) return false;
+    await sleep(POLL_EVERY_MS);
+  }
+}
+
 export default function Plan() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
@@ -92,6 +111,9 @@ export default function Plan() {
 
   async function handlePayment(plan) {
     setBuying(plan.key);
+    // The balance before checkout. A fresh fetch after a lost verify response
+    // could already include the new credits, and no increase would ever show.
+    const creditsBefore = userData?.credits ?? 0;
     try {
       const { order, plan: serverPlan, keyId } = await createPayment(plan.key);
       const response = await openCheckout({
@@ -109,11 +131,23 @@ export default function Plan() {
         result = await verifyWithRetry(response);
       } catch (err) {
         if (err.response?.data?.code === "CREDITS_PENDING" || !err.response) {
-          // The money was taken; the server keeps the payment as paid and can apply the credits later.
-          toast.error(
-            `Payment received, but adding credits is delayed. Please refresh in a minute. Order: ${response.razorpay_order_id}`,
-            { duration: 15000 }
+          // The money was taken. The server's reconcile job adds the credits
+          // (it also recovers a verify that never arrived), so wait for them.
+          const orderId = response.razorpay_order_id;
+          const toastId = toast.loading(
+            "Payment received. Your credits will be added automatically within a few minutes."
           );
+          // Not awaited, so the page stays usable while we wait.
+          waitForCredits(refreshUser, creditsBefore).then((arrived) => {
+            if (arrived) {
+              toast.success(`Payment successful. ${serverPlan.credits} credits added!`, { id: toastId });
+            } else {
+              toast.error(
+                `Your credits are still on the way and will appear on their own. If they don't, contact support with order ${orderId}.`,
+                { id: toastId, duration: 15000 }
+              );
+            }
+          });
           return;
         }
         throw err;
