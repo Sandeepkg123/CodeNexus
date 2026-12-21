@@ -20,6 +20,28 @@ const MAX_MESSAGE_LENGTH = 4000;
 const WRITE_EVENTS = new Set(["folder_created", "file_created", "file_updated", "file_deleted"]);
 const WRITE_TOOLS = new Set(["create_folder", "create_file", "update_file", "edit_file", "delete_file"]);
 
+// Runs in progress, so a graceful shutdown can stop them and refund first.
+const activeRuns = new Set();
+let shuttingDown = false;
+// The abort reason a shutdown uses, to tell it apart from a client disconnect.
+const SHUTDOWN = Symbol("shutdown");
+
+/**
+ * Graceful shutdown: abort every run. Each one refunds when no file was
+ * written, sends an `error` event and ends its stream. Resolves when all of
+ * them have finished. Chats that arrive afterwards get 503.
+ */
+export function abortActiveChats() {
+  shuttingDown = true;
+  const runs = [...activeRuns];
+  if (runs.length) console.log(`[ai] shutdown: stopping ${runs.length} running chat request(s)`);
+  for (const run of runs) run.abort.abort(SHUTDOWN);
+  return Promise.allSettled(runs.map((run) => run.done));
+}
+
+const restarting = (res) =>
+  res.status(503).json({ message: "The AI service is restarting. Please try again in a moment." });
+
 function sendEvent(res, type, data) {
   if (res.writableEnded || res.destroyed) return false;
   res.write(`event: ${type}\ndata: ${JSON.stringify(data ?? {})}\n\n`);
@@ -111,7 +133,22 @@ export async function chat(req, res) {
     console.error(`[ai] not configured: ${configError}`);
     return res.status(503).json({ message: "AI is not configured on the server", code: "AI_NOT_CONFIGURED" });
   }
+  if (shuttingDown) return restarting(res);
 
+  // Registered before the charge, so a shutdown that starts during it still refunds.
+  const abort = new AbortController();
+  let finished;
+  const run = { abort, done: new Promise((resolve) => (finished = resolve)) };
+  activeRuns.add(run);
+  try {
+    await runChat({ res, userId, projectId, message, history, abort });
+  } finally {
+    activeRuns.delete(run);
+    finished();
+  }
+}
+
+async function runChat({ res, userId, projectId, message, history, abort }) {
   const requestId = crypto.randomUUID();
   let credits;
   try {
@@ -121,6 +158,11 @@ export async function chat(req, res) {
   } catch (err) {
     const status = err.status || 500;
     return res.status(status).json(err.code ? { message: err.message, code: err.code } : { message: err.message });
+  }
+  if (abort.signal.aborted) {
+    // The server began shutting down while the credits were being deducted.
+    await refundCredits({ userId, amount: AI_CREDIT_COST, referenceId: requestId });
+    return restarting(res);
   }
 
   res.writeHead(200, {
@@ -132,7 +174,6 @@ export async function chat(req, res) {
   res.flushHeaders?.();
 
   // Stop the graph (and the LLM calls we pay for) when the client goes away.
-  const abort = new AbortController();
   let disconnected = false;
   res.on("close", () => {
     if (!res.writableEnded) {
@@ -184,7 +225,7 @@ export async function chat(req, res) {
     });
 
     for await (const [mode, chunk] of stream) {
-      if (disconnected) break;
+      if (disconnected || abort.signal.aborted) break;
       if (mode === "messages") {
         onLiveChunk(chunk);
         continue;
@@ -214,6 +255,9 @@ export async function chat(req, res) {
       }
     }
 
+    // A shutdown abort that ended the stream without throwing takes the shutdown path below.
+    if (abort.signal.reason === SHUTDOWN && !disconnected) throw abort.signal.reason;
+
     if (disconnected) {
       await refundStopped();
     } else {
@@ -236,6 +280,22 @@ export async function chat(req, res) {
       }
     }
   } catch (err) {
+    if (abort.signal.reason === SHUTDOWN && !disconnected) {
+      // Graceful shutdown: a failure the user didn't cause. Refund unless a file
+      // was written (as for any failed run), and tell the client.
+      const refunded = await refundUnused();
+      console.log(`[ai] request ${requestId} stopped by shutdown${refunded ? " (refunded)" : ""}`);
+      sendEvent(res, "error", {
+        success: false,
+        code: "AI_FAILED",
+        message: refunded
+          ? "The AI service restarted during your request. Your credits were refunded. Please try again."
+          : "The AI service restarted during your request. Please try again.",
+        refunded,
+        credits,
+      });
+      return;
+    }
     if (disconnected || abort.signal.aborted) {
       await refundStopped();
       return;

@@ -3,8 +3,10 @@ import express from "express";
 import cookieParser from "cookie-parser";
 import morgan from "morgan";
 
-import { connectDB } from "../../shared/db.js";
+import { closeDB, connectDB } from "../../shared/db.js";
 import { errorHandler, listenHost, notFound } from "../../shared/http.js";
+import { closeRedis } from "../../shared/redis.js";
+import { gracefulShutdown } from "../../shared/shutdown.js";
 import authRoutes from "./routes/auth.routes.js";
 import internalRoutes from "./routes/internal.routes.js";
 
@@ -24,7 +26,8 @@ app.use(errorHandler);
 
 try {
   await connectDB();
-  app.listen(PORT, listenHost(), () => console.log(`[auth] listening on :${PORT}`));
+  const server = app.listen(PORT, listenHost(), () => console.log(`[auth] listening on :${PORT}`));
+  gracefulShutdown({ name: "auth", server, close: [closeDB, closeRedis] });
 } catch (err) {
   console.error(`[auth] failed to start: ${err.message}`);
   process.exit(1);

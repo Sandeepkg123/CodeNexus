@@ -3,6 +3,8 @@ import express from "express";
 import morgan from "morgan";
 
 import { errorHandler, listenHost, notFound } from "../../shared/http.js";
+import { gracefulShutdown } from "../../shared/shutdown.js";
+import { abortActiveChats } from "./controllers/ai.controller.js";
 import { describeLlm, llmConfigError } from "./utils/llm.js";
 import aiRoutes from "./routes/ai.routes.js";
 
@@ -29,3 +31,7 @@ const server = app.listen(PORT, listenHost(), () => {
 });
 // Agent runs can take minutes, so don't let Node time out the response.
 server.requestTimeout = 0;
+
+// On shutdown, running chats are aborted right away (they refund and end their
+// streams) instead of waiting for minutes-long agent runs.
+gracefulShutdown({ name: "ai", server, hooks: [abortActiveChats] });

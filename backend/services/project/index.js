@@ -2,8 +2,10 @@ import "dotenv/config";
 import express from "express";
 import morgan from "morgan";
 
-import { connectDB } from "../../shared/db.js";
+import { closeDB, connectDB } from "../../shared/db.js";
 import { errorHandler, listenHost, notFound } from "../../shared/http.js";
+import { closeRedis } from "../../shared/redis.js";
+import { gracefulShutdown } from "../../shared/shutdown.js";
 import projectRoutes from "./routes/project.routes.js";
 
 const PORT = Number(process.env.PORT) || 8002;
@@ -20,7 +22,8 @@ app.use(errorHandler);
 
 try {
   await connectDB();
-  app.listen(PORT, listenHost(), () => console.log(`[project] listening on :${PORT}`));
+  const server = app.listen(PORT, listenHost(), () => console.log(`[project] listening on :${PORT}`));
+  gracefulShutdown({ name: "project", server, close: [closeDB, closeRedis] });
 } catch (err) {
   console.error(`[project] failed to start: ${err.message}`);
   process.exit(1);

@@ -131,25 +131,37 @@ export async function reconcilePayments({
   return stats;
 }
 
-/** Run once now, then every intervalMs. Runs never overlap, and the timer doesn't keep the process alive. */
+/**
+ * Run once now, then every intervalMs. Runs never overlap, and the timer
+ * doesn't keep the process alive. Returns stop(): it clears the timer and
+ * resolves once the run in progress (if any) has finished, so a graceful
+ * shutdown doesn't close MongoDB under it.
+ */
 export function startReconcileJob({ intervalMs = RECONCILE_INTERVAL_MS } = {}) {
-  let running = false;
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try {
-      const { recovered, credited, failed } = await reconcilePayments();
-      if (recovered || credited || failed) {
-        console.log(`[payment] reconcile run: ${recovered} recovered, ${credited} credited, ${failed} failed`);
+  let current = null;
+  let stopped = false;
+  const tick = () => {
+    if (current || stopped) return current;
+    current = (async () => {
+      try {
+        const { recovered, credited, failed } = await reconcilePayments();
+        if (recovered || credited || failed) {
+          console.log(`[payment] reconcile run: ${recovered} recovered, ${credited} credited, ${failed} failed`);
+        }
+      } catch (err) {
+        console.error(`[payment] reconcile run failed: ${errText(err)}`);
+      } finally {
+        current = null;
       }
-    } catch (err) {
-      console.error(`[payment] reconcile run failed: ${errText(err)}`);
-    } finally {
-      running = false;
-    }
+    })();
+    return current;
   };
   tick();
   const timer = setInterval(tick, intervalMs);
   timer.unref();
-  return () => clearInterval(timer);
+  return async function stop() {
+    stopped = true;
+    clearInterval(timer);
+    await current;
+  };
 }

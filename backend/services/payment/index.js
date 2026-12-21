@@ -2,8 +2,9 @@ import "dotenv/config";
 import express from "express";
 import morgan from "morgan";
 
-import { connectDB } from "../../shared/db.js";
+import { closeDB, connectDB } from "../../shared/db.js";
 import { errorHandler, listenHost, notFound } from "../../shared/http.js";
+import { gracefulShutdown } from "../../shared/shutdown.js";
 import { paymentsConfigured } from "./config/razorpay.js";
 import { startReconcileJob } from "./lib/reconcile.js";
 import paymentRoutes from "./routes/payment.routes.js";
@@ -23,12 +24,14 @@ app.use(errorHandler);
 
 try {
   await connectDB();
-  app.listen(PORT, listenHost(), () => {
+  const server = app.listen(PORT, listenHost(), () => {
     console.log(`[payment] listening on :${PORT}`);
     if (!paymentsConfigured()) console.warn("[payment] WARNING: Razorpay keys are not set. Payment routes will return 503.");
   });
   // Credits that /verify couldn't deliver (CREDITS_PENDING, or a tab closed before verify): retried every minute.
-  startReconcileJob();
+  const stopReconcile = startReconcileJob();
+  // The reconcile run in progress (if any) finishes before MongoDB is closed.
+  gracefulShutdown({ name: "payment", server, hooks: [stopReconcile], close: [closeDB] });
 } catch (err) {
   console.error(`[payment] failed to start: ${err.message}`);
   process.exit(1);

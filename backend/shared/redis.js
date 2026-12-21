@@ -20,6 +20,20 @@ redis.on("error", (err) => {
 });
 redis.on("ready", () => console.log("[redis] connected"));
 
+/**
+ * Close the connection (graceful shutdown). QUIT lets queued commands finish;
+ * if Redis doesn't answer within a second, the socket is dropped instead.
+ */
+export async function closeRedis() {
+  if (redis.status === "end") return;
+  const quit = redis.quit().catch(() => {});
+  const timedOut = await Promise.race([
+    quit.then(() => false),
+    new Promise((resolve) => setTimeout(resolve, 1_000, true)),
+  ]);
+  if (timedOut) redis.disconnect();
+}
+
 /** GET a key and JSON.parse it. Returns null when missing or unparsable. */
 export async function getJSON(key) {
   const raw = await redis.get(key);

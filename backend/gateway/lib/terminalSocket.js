@@ -14,8 +14,13 @@ function reject(socket, status, reason) {
   socket.destroy();
 }
 
+/**
+ * Returns { proxy, closeAll }. closeAll() destroys every proxied terminal
+ * WebSocket (graceful shutdown: server.close() never closes upgraded sockets).
+ */
 export function attachTerminalSocketProxy(server, { target, allowedOrigins }) {
   const socketProxy = httpProxy.createProxyServer({ target, ws: true });
+  const openSockets = new Set();
 
   socketProxy.on("error", (err, req, socket) => {
     console.error(`[gateway] terminal socket proxy error: ${err.code || err.message}`);
@@ -47,8 +52,15 @@ export function attachTerminalSocketProxy(server, { target, allowedOrigins }) {
 
     delete req.headers["x-internal-key"];
     req.headers["x-user-id"] = String(user._id);
+    openSockets.add(socket);
+    socket.once("close", () => openSockets.delete(socket));
     socketProxy.ws(req, socket, head);
   });
 
-  return socketProxy;
+  function closeAll() {
+    for (const socket of openSockets) socket.destroy();
+    openSockets.clear();
+  }
+
+  return { proxy: socketProxy, closeAll };
 }

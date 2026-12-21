@@ -17,10 +17,34 @@
 name: codenexus
 
 # Shared settings for the seven backend services (profile "full" only).
-# INTERNAL_API_KEY goes only to the services that use it: auth (checks it), ai and payment (send it).
+# INTERNAL_API_KEY goes only to the services that use it: auth and project
+# (check it), ai, payment and file (send it). Never to the terminal.
+#
+# init: true runs tini as PID 1: it forwards SIGTERM to node and reaps zombie
+# processes (the terminal's shells). On SIGTERM each service drains for up to
+# 8 s and exits by itself at 9.5 s (backend/shared/shutdown.js), inside the
+# 10 s grace period before Docker sends SIGKILL.
+#
+# The healthcheck uses node's fetch (the images have no curl or wget) against
+# the service's own GET /health; every service sets PORT. A `depends_on:` in a
+# service replaces this one entirely (YAML merge is shallow), so it must list
+# redis and mongo again.
 x-backend: &backend
   profiles: ["full"]
   restart: unless-stopped
+  init: true
+  stop_grace_period: 10s
+  healthcheck:
+    test:
+      - CMD
+      - node
+      - -e
+      - "fetch('http://127.0.0.1:'+process.env.PORT+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+    interval: 10s
+    timeout: 5s
+    retries: 5
+    start_period: 30s
+    start_interval: 2s
   depends_on:
     redis: { condition: service_healthy }
     mongo: { condition: service_healthy }
@@ -75,6 +99,16 @@ services:
     <<: *backend
     build: { context: ./backend, dockerfile: gateway/Dockerfile }
     image: codenexus/gateway
+    # Starts once every service answers /health. Compose also stops services in
+    # reverse order, so the gateway stops taking requests before they go away.
+    depends_on:
+      redis: { condition: service_healthy }
+      auth: { condition: service_healthy }
+      project: { condition: service_healthy }
+      file: { condition: service_healthy }
+      ai: { condition: service_healthy }
+      terminal: { condition: service_healthy }
+      payment: { condition: service_healthy }
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
     environment:
@@ -126,6 +160,11 @@ services:
     <<: *backend
     build: { context: ./backend, dockerfile: services/ai/Dockerfile }
     image: codenexus/ai
+    # Stopped before auth, so the refunds of chats aborted by a shutdown still reach it.
+    depends_on:
+      redis: { condition: service_healthy }
+      mongo: { condition: service_healthy }
+      auth: { condition: service_healthy }
     environment:
       <<: *common-env
       PORT: "8004"
@@ -161,6 +200,11 @@ services:
     <<: *backend
     build: { context: ./backend, dockerfile: services/payment/Dockerfile }
     image: codenexus/payment
+    # Stopped before auth, so a reconcile run that is finishing can still grant credits.
+    depends_on:
+      redis: { condition: service_healthy }
+      mongo: { condition: service_healthy }
+      auth: { condition: service_healthy }
     environment:
       <<: *common-env
       PORT: "8006"

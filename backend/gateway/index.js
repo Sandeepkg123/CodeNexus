@@ -9,7 +9,9 @@ import protect from "./middleware/protect.js";
 import { blockInternalRoutes, stripSpoofableHeaders } from "./middleware/security.js";
 import { proxyTo, proxyWithHeader } from "./lib/proxy.js";
 import { attachTerminalSocketProxy } from "./lib/terminalSocket.js";
-import { listenHost } from "../shared/http.js";
+import { health, listenHost } from "../shared/http.js";
+import { closeRedis } from "../shared/redis.js";
+import { gracefulShutdown } from "../shared/shutdown.js";
 
 const PORT = Number(process.env.PORT) || 8000;
 const FRONTEND_URLS = (process.env.FRONTEND_URL || "http://localhost:5173")
@@ -38,6 +40,8 @@ app.use(blockInternalRoutes);
 
 // Health check (ALB target group) and smoke test.
 app.get("/", (req, res) => res.send("Hello from gateway"));
+// Liveness for docker compose and ECS: no session, and no call to any service.
+app.get("/health", health("gateway"));
 
 // The signed-in user, read straight from the Redis session.
 app.get("/api/me", protect, (req, res) => res.json(req.user));
@@ -64,7 +68,11 @@ const server = http.createServer(app);
 server.keepAliveTimeout = 310_000;
 server.headersTimeout = 320_000;
 
-attachTerminalSocketProxy(server, { target: SERVICES.terminal, allowedOrigins: FRONTEND_URLS });
+const terminalSockets = attachTerminalSocketProxy(server, { target: SERVICES.terminal, allowedOrigins: FRONTEND_URLS });
+
+// Open terminal WebSockets are closed at once (the client reconnects); HTTP
+// requests in flight get the usual drain.
+gracefulShutdown({ name: "gateway", server, hooks: [terminalSockets.closeAll], close: [closeRedis] });
 
 server.listen(PORT, listenHost(), () => {
   console.log(`[gateway] listening on http://${listenHost()}:${PORT}`);

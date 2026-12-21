@@ -18,4 +18,9 @@ export async function connectDB(uri = process.env.MONGODB_URI) {
   return mongoose.connection;
 }
 
+/** Close the connection pool (graceful shutdown). */
+export async function closeDB() {
+  await mongoose.disconnect();
+}
+
 export { mongoose };
