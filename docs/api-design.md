@@ -267,6 +267,7 @@ All queries are scoped by `owner = x-user-id` and `isDeleted: false`. `File` and
 | POST | `/api/file/create-folder` | `{ projectId, parentId, name }` | `201 File` (`type: "folder"`) |
 | POST | `/api/file/create-file` | `{ projectId, parentId, name, content?, language? }` | `201 File` |
 | POST | `/api/file/update/:id` | `{ name?, content?, baseUpdatedAt? }` | `200 File`. `409 FILE_CHANGED` when `baseUpdatedAt` is stale (see Rules). |
+| POST | `/api/file/move/:id` | `{ parentId }` (`null` or `""` = the root) | `200 File`. **Change (new):** moves a file or folder, with everything inside, to another folder of the same project. `updatedAt` is unchanged (it is the content version `baseUpdatedAt` checks). Same parent → `200`, no write. `400` root, a file as the target, or a folder into itself or a descendant (`INVALID_PARENT`); `409 DUPLICATE_NAME` on a name clash; `409` when another move changed it meanwhile; `404` not yours. |
 | DELETE | `/api/file/:id` | — | `200 { message: "Deleted", count }`. Soft delete (`isDeleted: true`, `deletedAt: now`). **Change:** includes all descendants. Purged `FILE_PURGE_DAYS` later once the purge is enabled (not yet) ([database-design.md §2.4](database-design.md#24-file-file-db--files)). |
 | GET | `/api/file/:id` | — | `200 File` |
 | GET | `/api/file/tree/:projectId` | — | `200 TreeNode[]`, normally `[rootFolder]` with nested `children` |

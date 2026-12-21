@@ -8,6 +8,7 @@ import {
   deleteProjectFiles,
   getFile,
   getTree,
+  moveFile,
   updateFile,
 } from "../controllers/file.controller.js";
 
@@ -19,6 +20,7 @@ router.post("/create-root-folder", createRootFolder);
 router.post("/create-folder", createFolder);
 router.post("/create-file", createFile);
 router.post("/update/:id", updateFile);
+router.post("/move/:id", moveFile);
 router.get("/tree/:projectId", getTree);
 router.delete("/project/:projectId", deleteProjectFiles);
 

@@ -214,6 +214,71 @@ export async function updateFile(req, res, next) {
   }
 }
 
+/** True when walking up the parents from startId meets nodeId (at most 256 levels). */
+async function reachesNode(startId, nodeId, owner) {
+  let current = startId;
+  for (let depth = 0; current && depth < 256; depth++) {
+    if (String(current) === String(nodeId)) return true;
+    const parent = await File.findOne({ _id: current, owner, ...live }, { parentId: 1 }).lean();
+    current = parent?.parentId ?? null;
+  }
+  return false;
+}
+
+// POST /move/:id  { parentId }  (null or "" means the root folder)
+// Moves a file or folder (with everything inside it) to another folder of the
+// same project. updatedAt is left alone: it is the content version that
+// baseUpdatedAt checks, and a move doesn't change the content, so an editor
+// tab open on the file keeps saving without a false FILE_CHANGED.
+export async function moveFile(req, res, next) {
+  try {
+    const owner = requireUserId(req);
+    const { id } = req.params;
+    if (!isValidId(id)) throw fileNotFound();
+
+    const node = await File.findOne({ _id: id, owner, ...live });
+    if (!node) throw fileNotFound();
+    if (node.parentId === null || node.isRoot) {
+      throw new HttpError(400, "The project's root folder can't be moved");
+    }
+
+    const target = await resolveParent(owner, node.projectId, req.body?.parentId);
+    if (String(target._id) === String(node.parentId)) return res.json(node); // already there
+
+    if (node.type === "folder") {
+      const inside = await collectSubtreeIds(File, { rootId: node._id, owner, projectId: node.projectId });
+      if (inside.some((x) => String(x) === String(target._id))) {
+        throw new HttpError(400, "A folder can't be moved into itself", "INVALID_PARENT");
+      }
+    }
+
+    // Only if it is still where we read it, so two moves can't interleave.
+    const moved = await File.findOneAndUpdate(
+      { _id: node._id, owner, ...live, parentId: node.parentId },
+      { $set: { parentId: target._id } },
+      { returnDocument: "after", timestamps: false }
+    )
+      .lean()
+      .catch((err) => {
+        throw duplicateName(err);
+      });
+    if (!moved) throw new HttpError(409, "This file was moved or deleted meanwhile. Reload and try again.");
+
+    // Two folder moves at the same moment (A into B while B goes into A) can
+    // each pass the check above and form a loop cut off from the root. Walk up
+    // from the new parent; if the path meets this folder, undo the move.
+    if (node.type === "folder" && (await reachesNode(target._id, node._id, owner))) {
+      await File.updateOne({ _id: node._id, owner, parentId: target._id }, { $set: { parentId: node.parentId } }, { timestamps: false });
+      throw new HttpError(409, "Another move changed these folders meanwhile. Reload and try again.");
+    }
+
+    touchProject({ owner, projectId: node.projectId });
+    return res.json(moved);
+  } catch (err) {
+    next(err);
+  }
+}
+
 // DELETE /:id  (soft delete, including every descendant)
 export async function deleteFile(req, res, next) {
   try {
