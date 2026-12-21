@@ -12,6 +12,8 @@ import Logo from "../components/Logo.jsx";
 import { createProject, deleteProject, getAllProjects, toggleStar } from "../features/project.js";
 import { errorMessage } from "../utils/axios.js";
 import { canPrefetch, onIdle } from "../utils/idle.js";
+import { useDialog } from "../hooks/useDialog.js";
+import { useMediaQuery } from "../hooks/useMediaQuery.js";
 import { preloadProjectPage } from "../routes.js";
 import { removeProject, setProjects, upsertProject } from "../redux/projectSlice.js";
 
@@ -84,6 +86,15 @@ export default function Dashboard() {
   const [loadError, setLoadError] = useState(null); // the message of the last failed load
   const [showNew, setShowNew] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const drawerRef = useRef(null);
+  const closeDrawer = useCallback(() => setMobileSidebarOpen(false), []);
+  // Escape closes the drawer, Tab stays inside it, and focus returns to the menu button.
+  useDialog(drawerRef, mobileSidebarOpen, closeDrawer);
+  // The drawer is mobile-only; widening the window past `md` shouldn't leave an invisible focus trap.
+  const isDesktop = useMediaQuery("(min-width: 768px)");
+  useEffect(() => {
+    if (isDesktop) setMobileSidebarOpen(false);
+  }, [isDesktop]);
 
   // Bumped by every create, star and delete. A list request that started before
   // one of them may predate it, so its answer is dropped and the list fetched again.
@@ -187,10 +198,16 @@ export default function Dashboard() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setMobileSidebarOpen(false)}
+              onClick={closeDrawer}
             />
             <m.aside
-              className="absolute inset-y-0 left-0 flex w-[72%] max-w-[80vw] flex-col border-r border-line bg-panel"
+              ref={drawerRef}
+              id="mobile-menu"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Menu"
+              tabIndex={-1}
+              className="absolute inset-y-0 left-0 flex w-[72%] max-w-[80vw] flex-col border-r border-line bg-panel outline-none"
               initial={{ x: "-100%" }}
               animate={{ x: 0 }}
               exit={{ x: "-100%" }}
@@ -198,7 +215,11 @@ export default function Dashboard() {
             >
               <div className="flex items-center justify-between border-b border-line px-4 py-3">
                 <span className="font-medium">Menu</span>
-                <button onClick={() => setMobileSidebarOpen(false)} className="rounded-lg p-1.5 text-muted hover:bg-panel-2 hover:text-white">
+                <button
+                  onClick={closeDrawer}
+                  aria-label="Close menu"
+                  className="rounded-lg p-1.5 text-muted hover:bg-panel-2 hover:text-white"
+                >
                   <X className="h-5 w-5" />
                 </button>
               </div>
@@ -211,7 +232,13 @@ export default function Dashboard() {
       <main className="min-w-0 flex-1 overflow-y-auto">
         <div className="flex items-center justify-between border-b border-line px-4 py-3 md:hidden">
           <Logo size="sm" />
-          <button onClick={() => setMobileSidebarOpen(true)} className="rounded-lg p-2 text-muted hover:bg-panel-2 hover:text-white">
+          <button
+            onClick={() => setMobileSidebarOpen(true)}
+            aria-label="Open menu"
+            aria-expanded={mobileSidebarOpen}
+            aria-controls="mobile-menu"
+            className="rounded-lg p-2 text-muted hover:bg-panel-2 hover:text-white"
+          >
             <Menu className="h-5 w-5" />
           </button>
         </div>
@@ -228,6 +255,8 @@ export default function Dashboard() {
               <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
                 <input
+                  type="search"
+                  aria-label="Search projects"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Search projects"

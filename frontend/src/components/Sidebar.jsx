@@ -30,8 +30,8 @@ function CreditWarning({ credits }) {
   }
   const left = Math.floor(credits / AI_REQUEST_COST);
   return (
-    <p role="status" className="mt-1 flex items-start gap-1.5 text-xs text-amber-300">
-      <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+    <p role="status" className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-amber-300">
+      <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       <span>
         Running low: {left} AI request{left === 1 ? "" : "s"} left.{" "}
         <Link to="/plan" className="font-medium text-amber-200 underline underline-offset-2 hover:text-amber-100">
