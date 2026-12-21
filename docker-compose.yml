@@ -153,6 +153,7 @@ services:
       PORT: "8005"
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
       FILE_SERVICE_URL: http://file:8003
+      PROJECT_SERVICE_URL: http://project:8002
 
   payment:
     <<: *backend

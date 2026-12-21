@@ -6,6 +6,7 @@ import { Server } from "socket.io";
 import pty from "node-pty";
 
 import { health, isValidId, listenHost } from "../../shared/http.js";
+import { assertProjectAccess } from "./lib/access.js";
 import { shellCommand, shellEnv } from "./lib/shell.js";
 import { WORKSPACE_ROOT, WorkspaceError, syncProject } from "./lib/workspace.js";
 
@@ -17,6 +18,7 @@ const FRONTEND_URLS = (process.env.FRONTEND_URL || "http://localhost:5173")
 const MAX_TERMINALS_PER_USER = Number(process.env.MAX_TERMINALS_PER_USER) || 2;
 const IDLE_TIMEOUT_MS = (Number(process.env.TERMINAL_IDLE_MINUTES) || 30) * 60_000;
 const MAX_INPUT_CHUNK = 64 * 1024;
+const IDLE_SWEEP_MS = Math.max(1_000, Math.min(60_000, IDLE_TIMEOUT_MS));
 const SHELL = shellCommand();
 
 const RED = (text) => `\r\n\x1b[31m${text}\x1b[0m\r\n`;
@@ -32,12 +34,17 @@ const normalizeRows = (rows) => clamp(rows, 5, 200, 30);
 
 // socket.id -> { userId, projectId, pty, lastActivity }
 const sessions = new Map();
+// socket.id -> { userId, projectId, next } while a terminal:init is checking
+// access and syncing (before its shell exists). One per socket at a time.
+const starting = new Map();
 
 function send(socket, data) {
   if (!socket.connected) return;
   socket.emit("terminal:data", String(data ?? ""));
 }
 
+// Kills on purpose (re-init, idle, disconnect, shutdown) delete the session
+// first, so the shell's onExit sees it's no longer current and stays quiet.
 function killSession(socketId) {
   const session = sessions.get(socketId);
   if (!session) return;
@@ -49,11 +56,16 @@ function killSession(socketId) {
   }
 }
 
+/** The user's terminals on other sockets: open shells plus inits still starting. */
 function terminalsOf(userId, exceptSocketId) {
   let count = 0;
   for (const [id, s] of sessions) if (s.userId === userId && id !== exceptSocketId) count++;
+  for (const [id, s] of starting) if (s.userId === userId && id !== exceptSocketId) count++;
   return count;
 }
+
+const limitMessage = () =>
+  RED(`You can have at most ${MAX_TERMINALS_PER_USER} terminals open. Close one and retry.`);
 
 const app = express();
 app.disable("x-powered-by");
@@ -79,31 +91,56 @@ io.use((socket, next) => {
 io.on("connection", (socket) => {
   const { userId } = socket.data;
 
-  socket.on("terminal:init", async (payload = {}) => {
-    const projectId = payload?.projectId;
-    try {
-      if (!isValidId(projectId)) return send(socket, RED("A valid projectId is required"));
-      if (terminalsOf(userId, socket.id) >= MAX_TERMINALS_PER_USER) {
-        return send(socket, RED(`You can have at most ${MAX_TERMINALS_PER_USER} terminals open. Close one and retry.`));
-      }
+  // One init at a time per socket, so two shells can never start for one
+  // socket. A repeat for the same project while one is starting is dropped;
+  // one for another project runs when the current one finishes.
+  socket.on("terminal:init", (payload = {}) => {
+    const inProgress = starting.get(socket.id);
+    if (inProgress) {
+      if (payload?.projectId !== inProgress.projectId) inProgress.next = payload;
+      return;
+    }
+    startTerminal(payload);
+  });
 
-      killSession(socket.id);
+  async function startTerminal(payload) {
+    const projectId = payload?.projectId;
+    if (!isValidId(projectId)) return send(socket, RED("A valid projectId is required"));
+    if (terminalsOf(userId, socket.id) >= MAX_TERMINALS_PER_USER) return send(socket, limitMessage());
+
+    killSession(socket.id);
+    // Registered before the first await, so the lock and the per-user count
+    // cover the whole access check and sync.
+    const pending = { userId, projectId, next: null };
+    starting.set(socket.id, pending);
+    try {
       const cols = normalizeCols(payload.cols);
       const rows = normalizeRows(payload.rows);
 
       send(socket, "\x1b[90mSyncing project files…\x1b[0m\r\n");
+      await assertProjectAccess({ projectId, userId });
       const { root } = await syncProject({ projectId, userId });
-      if (!socket.connected) return;
+      if (!socket.connected || pending.next) return; // gone, or replaced by an init for another project
+      // Re-check after the awaits: other sockets may have opened shells meanwhile.
+      if (terminalsOf(userId, socket.id) >= MAX_TERMINALS_PER_USER) return send(socket, limitMessage());
 
+      killSession(socket.id);
       const shell = pty.spawn(SHELL, [], { name: "xterm-256color", cols, rows, cwd: root, env: shellEnv() });
       const session = { userId, projectId, pty: shell, lastActivity: Date.now() };
       sessions.set(socket.id, session);
 
-      shell.onData((data) => send(socket, data));
+      shell.onData((data) => {
+        // Output counts as activity, so a quiet-keyboard `npm run dev` that's
+        // still printing isn't closed by the idle sweep.
+        session.lastActivity = Date.now();
+        send(socket, data);
+      });
       shell.onExit(({ exitCode }) => {
+        // Not current: it was killed on purpose (re-init, idle, disconnect), which reports itself.
+        if (sessions.get(socket.id) !== session) return;
+        sessions.delete(socket.id);
         send(socket, YELLOW(`Shell exited with code ${exitCode}`));
-        // Only forget the session if it's still this shell (a re-init may have replaced it).
-        if (sessions.get(socket.id)?.pty === shell) sessions.delete(socket.id);
+        if (socket.connected) socket.emit("terminal:exit", { exitCode, reason: "exited" });
       });
 
       socket.emit("terminal:ready", { cols, rows });
@@ -116,8 +153,11 @@ io.on("connection", (socket) => {
             : "Could not start the terminal";
       if (!(err instanceof WorkspaceError)) console.error("[terminal] init failed:", err.message);
       send(socket, RED(message));
+    } finally {
+      if (starting.get(socket.id) === pending) starting.delete(socket.id);
+      if (pending.next && socket.connected) startTerminal(pending.next);
     }
-  });
+  }
 
   // The editor changed files (AI run, save, create, rename, delete): copy them
   // into the running shell's workspace. Uses the session's own project and user,
@@ -165,19 +205,25 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("disconnect", () => killSession(socket.id));
+  socket.on("disconnect", () => {
+    starting.delete(socket.id);
+    killSession(socket.id);
+  });
 });
 
-// Close shells nobody has typed in for a while.
+// Close shells with no input and no output for a while.
 const idleSweep = setInterval(() => {
   const now = Date.now();
   for (const [socketId, session] of sessions) {
     if (now - session.lastActivity < IDLE_TIMEOUT_MS) continue;
-    const socket = io.sockets.sockets.get(socketId);
-    if (socket) send(socket, YELLOW("Terminal closed after inactivity. Reopen it to start a new session."));
     killSession(socketId);
+    const socket = io.sockets.sockets.get(socketId);
+    if (socket) {
+      send(socket, YELLOW("Terminal closed after inactivity. Reopen it to start a new session."));
+      socket.emit("terminal:exit", { exitCode: null, reason: "idle" });
+    }
   }
-}, 60_000);
+}, IDLE_SWEEP_MS);
 idleSweep.unref();
 
 function shutdown() {
