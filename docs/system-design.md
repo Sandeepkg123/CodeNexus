@@ -341,7 +341,8 @@ sequenceDiagram
     else ok
         G->>T: proxy upgrade + x-user-id
         T-->>B: connected
-        B->>T: terminal:init {projectId, cols, rows}
+        B->>T: terminal:init {projectId, cols, rows, resumeToken?, received?}
+        Note over B: sent once the terminal is first visible (lazy start)
         Note over T: one init at a time per socket
         T->>P: GET /:projectId/access (x-user-id from handshake)
         alt 404
@@ -350,12 +351,16 @@ sequenceDiagram
         T->>F: GET /tree/:projectId (x-user-id from handshake)
         T->>T: sync files to WORKSPACE_ROOT/{userId}/{projectId}, delete removed ones (queued per workspace)
         T->>T: pty.spawn(bash, cwd=workspace, env=allowlist)
-        T-->>B: terminal:ready {cols, rows}
+        T-->>B: terminal:ready {cols, rows, resumeToken, resumed, offset}
         B->>T: terminal:resize / terminal:write (keystrokes)
         T-->>B: terminal:data (output)
-        B->>T: terminal:sync (after any file change in the IDE)
-        T->>F: GET /tree/:projectId, then rewrite changed files
+        B->>T: terminal:sync {fileIds?} (after a save: that file; other changes: everything)
+        T->>F: GET /:id for each id (or GET /tree/:projectId), then write what changed
         T-->>B: terminal:synced
+        Note over T: every 3 s, tracked files edited in the shell
+        T->>F: POST /update/:id {content, baseUpdatedAt}
+        T-->>B: terminal:files-changed {fileIds} (the IDE reloads them)
+        Note over B,T: a dropped connection keeps the shell 60 s; init with the resumeToken reattaches it
         T-->>B: terminal:exit {exitCode, reason} (shell exited, or idle timeout)
     end
 ```
@@ -579,6 +584,13 @@ Every row compares an alternative (a simpler approach, or how an earlier version
 | 39 | Rate limits | None | Redis fixed windows at the gateway (login, chat, project create), in memory for `terminal:init`; `429 RATE_LIMITED`, fail open | Login and chat floods, and project-create spam |
 | 40 | Project order and star | Opening a project bumps `updatedAt`; the star toggle reads, flips and saves | `timestamps: false` on open and star; an atomic update pipeline for the star; file changes "touch" the project | Opening reordered the dashboard, and two quick clicks could lose a toggle |
 | 41 | Project delete order | Delete the project, then (best effort) its files | Files first (502 keeps the project), project, files again; a TTL purge of soft-deleted files (implemented, not enabled yet) | A failed cascade left the files live forever, and soft-deleted files were never removed |
+| 42 | Logout | `GET /api/auth/logout` | `POST` only | A `GET` can be triggered by a link or an image on another site |
+| 43 | Terminal connection | A disconnect kills the shell; the terminal starts with the IDE | The shell outlives a dropped connection for `TERMINAL_REATTACH_MS` (60 s); `terminal:init` with the `resumeToken` (bound to user and project) reattaches it and replays missed output, a reload too. The socket opens only once the terminal is first visible | A Wi-Fi blip or a reload killed `npm run dev`; users who never open the terminal cost a shell |
+| 44 | Terminal sync direction | Disk only receives files | Two-way for tracked files: a shell edit is saved back with `baseUpdatedAt` and announced with `terminal:files-changed`; the editor wins when both changed. `terminal:sync {fileIds}` syncs only a saved file | `npm install` rewriting `package.json` was overwritten by the next sync; a save re-synced the whole project |
+| 45 | Monaco | `@monaco-editor/react` loads Monaco from the jsDelivr CDN | `monaco-editor` bundled by Vite (lazy chunk, workers from our origin), prefetched while the dashboard is idle | A blank editor for seconds on first open, no editor offline, a third-party script in the IDE |
+| 46 | Moving files | Not possible | `POST /api/file/move/:id {parentId}`, drag and drop and "Move to…" in the explorer; `updatedAt` unchanged | Reorganising a project meant recreating files by hand |
+| 47 | First load | Every page, Firebase and the full animation library in one 571 kB entry | Lazy routes (`src/routes.js`), Firebase imported on the login page only, `LazyMotion`, a cached vendor chunk; Razorpay's script loaded on `/plan` | 572 → 370 kB of JavaScript before the first paint |
+| 48 | Preview updates | The iframe rebuilds on every keystroke | Rebuild 500 ms after typing stops (or on save), and CSS-only changes swapped into the running page | The preview flashed, scrolled to the top and lost its state while typing |
 
 ## 13. Open decisions
 

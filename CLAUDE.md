@@ -6,7 +6,7 @@ Guidance for Claude Code when working in this repository.
 
 **CodeNexus** is a browser code editor with an AI coding agent, similar to Cursor or Bolt. It is a MERN microservices app.
 
-**Status (2026-12-20):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real credentials are in the local `.env` files and tested end to end in the browser: Firebase login with Atlas, the OmniRoute → Groq model chain, and a Razorpay test checkout. The per-phase progress table is in `docs/implementation-plan.md`.
+**Status (2026-12-21):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. An improvement pass (bug fixes, streaming chat, IDE and terminal UX, first-load size, reliability) is done too; system-design §12 #38–48 lists what it changed. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real credentials are in the local `.env` files and tested end to end in the browser: Firebase login with Atlas, the OmniRoute → Groq model chain, and a Razorpay test checkout. The per-phase progress table is in `docs/implementation-plan.md`.
 
 ## Read first
 
