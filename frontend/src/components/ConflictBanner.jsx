@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { FileX2, TriangleAlert } from "lucide-react";
 
 const BUTTON = "rounded border px-2 py-0.5 font-medium transition disabled:opacity-40";
@@ -6,8 +7,9 @@ const BUTTON = "rounded border px-2 py-0.5 font-medium transition disabled:opaci
  * Slim bar above the editor for a tab that needs a decision:
  * - tab.conflict: the file changed on the server (the AI, or another tab) while this tab had unsaved edits.
  * - tab.deleted: the file was deleted while this tab had unsaved edits.
+ * tab is the active tab's summary ({ conflict, deleted, saving } are booleans).
  */
-export default function ConflictBanner({ tab, comparing, onReload, onKeepMine, onCompare, onSaveAsNew, onDiscard }) {
+function ConflictBanner({ tab, comparing, onReload, onKeepMine, onCompare, onSaveAsNew, onDiscard }) {
   if (!tab) return null;
 
   if (tab.deleted) {
@@ -45,3 +47,5 @@ export default function ConflictBanner({ tab, comparing, onReload, onKeepMine, o
     </div>
   );
 }
+
+export default memo(ConflictBanner);

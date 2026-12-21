@@ -1,13 +1,15 @@
+import { memo } from "react";
 import { Loader2, Save, TriangleAlert, X } from "lucide-react";
 import { fileIcon } from "../utils/fileIcons.js";
 
 /**
  * Open-file tabs plus the Save button.
- * tab: { id, name, language, content, savedContent, saving, conflict, deleted }
+ * tab: a summary, { id, name, dirty, saving, conflict, deleted } (booleans), never the text: typing re-renders
+ * the tab bar only when a dirty flag flips.
  */
-export default function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }) {
+function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }) {
   const active = tabs.find((t) => t.id === activeId);
-  const dirty = active && active.content !== active.savedContent;
+  const dirty = Boolean(active?.dirty);
   const blocked = Boolean(active?.conflict || active?.deleted);
 
   return (
@@ -15,7 +17,7 @@ export default function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }
       <div className="flex min-w-0 flex-1 overflow-x-auto">
         {tabs.map((tab) => {
           const { icon: Icon, color } = fileIcon(tab.name);
-          const tabDirty = tab.content !== tab.savedContent;
+          const tabDirty = tab.dirty;
           return (
             <div
               key={tab.id}
@@ -56,3 +58,5 @@ export default function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }
     </div>
   );
 }
+
+export default memo(EditorTabs);

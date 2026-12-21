@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, Maximize2, Minimize2, RefreshCw, Save, SquareTerminal, Zap } from "lucide-react";
 import { CSS_MESSAGE, buildPreview, isBundledProject } from "../utils/preview.js";
 
@@ -9,7 +9,7 @@ import { CSS_MESSAGE, buildPreview, isBundledProject } from "../utils/preview.js
  * page (see the shim in utils/preview.js) instead of reloading it, so the app's state survives.
  * onRefresh takes a fresh snapshot (the Reload button).
  */
-export default function Preview({ input, updateOnSave, onToggleUpdateOnSave, onRefresh }) {
+function Preview({ input, updateOnSave, onToggleUpdateOnSave, onRefresh }) {
   const [fullscreen, setFullscreen] = useState(false);
   const result = useMemo(() => buildPreview(input.tree, input.overrides), [input]);
   const bundled = result.files && isBundledProject(result.files);
@@ -130,3 +130,5 @@ export default function Preview({ input, updateOnSave, onToggleUpdateOnSave, onR
     </div>
   );
 }
+
+export default memo(Preview);

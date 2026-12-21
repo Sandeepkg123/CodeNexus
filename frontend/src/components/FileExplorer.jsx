@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FilePlus2, Folder, FolderOpen, FolderPlus, Pencil, RefreshCw, Trash2 } from "lucide-react";
 import { fileIcon } from "../utils/fileIcons.js";
 
@@ -127,7 +127,7 @@ function TreeNode({ node, depth, ctx }) {
  * File tree with a right-click menu.
  * onCreate(type, parentId, name), onRename(node, name) and onDelete(node) return false on failure.
  */
-export default function FileExplorer({ tree, activeFileId, onOpenFile, onCreate, onRename, onDelete, onRefresh }) {
+function FileExplorer({ tree, activeFileId, onOpenFile, onCreate, onRename, onDelete, onRefresh }) {
   const root = tree?.[0];
   const [expanded, setExpanded] = useState(() => new Set());
   const [menu, setMenu] = useState(null); // { x, y, node }
@@ -230,6 +230,8 @@ export default function FileExplorer({ tree, activeFileId, onOpenFile, onCreate,
     </div>
   );
 }
+
+export default memo(FileExplorer);
 
 function MenuItem({ icon: Icon, label, onClick, danger }) {
   return (

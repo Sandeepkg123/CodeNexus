@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Bot, Code2, Coins, Columns2, Eye, Files, PanelBottom, PanelLeft, PanelRight, SquareTerminal } from "lucide-react";
@@ -100,6 +100,31 @@ function markDeleted(tabs, isGone) {
   });
 }
 
+/** What the tab bar and the banner show: cheap to compare, and free of the text, which changes per keystroke. */
+const summaryOf = (t) => ({ id: t.id, name: t.name, dirty: isDirty(t), saving: t.saving, conflict: Boolean(t.conflict), deleted: t.deleted });
+const sameSummary = (a, b) =>
+  a.name === b.name && a.dirty === b.dirty && a.saving === b.saving && a.conflict === b.conflict && a.deleted === b.deleted;
+
+/** Tab summaries that keep their identity (each one, and the array) while nothing in them changed. */
+function useTabSummaries(tabs) {
+  const previous = useRef([]);
+  return useMemo(() => {
+    const before = previous.current;
+    const byId = new Map(before.map((s) => [s.id, s]));
+    let unchanged = before.length === tabs.length;
+    const next = tabs.map((t, i) => {
+      const fresh = summaryOf(t);
+      const old = byId.get(t.id);
+      const summary = old && sameSummary(old, fresh) ? old : fresh;
+      if (before[i] !== summary) unchanged = false;
+      return summary;
+    });
+    if (unchanged) return before;
+    previous.current = next;
+    return next;
+  }, [tabs]);
+}
+
 /** Fold a fresh server copy of a file into its tab, without ever overwriting unsaved edits. */
 function mergeServerFile(tab, file) {
   if (tab.deleted) return tab;
@@ -126,7 +151,7 @@ function patchTreeContent(nodes, id, content) {
   });
 }
 
-function ToggleButton({ active, onClick, title, icon: Icon }) {
+const ToggleButton = memo(function ToggleButton({ active, onClick, title, icon: Icon }) {
   return (
     <button
       onClick={onClick}
@@ -136,7 +161,7 @@ function ToggleButton({ active, onClick, title, icon: Icon }) {
       <Icon className="h-4 w-4" />
     </button>
   );
-}
+});
 
 const VIEW_MODES = [
   { key: "code", label: "Code", icon: Code2 },
@@ -151,6 +176,65 @@ const MOBILE_TABS = [
   { key: "ai", label: "AI", icon: Bot },
   { key: "terminal", label: "Terminal", icon: SquareTerminal },
 ];
+
+/** The IDE's top bar. Memoized with stable props, so typing in the editor doesn't re-render it. */
+const TopBar = memo(function TopBar({ name, viewMode, onViewMode, showExplorer, showTerminal, showChat, onToggle, credits, onLeave }) {
+  return (
+    <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-panel px-2 sm:px-3">
+      <button onClick={() => onLeave("/dashboard")} title="Back to dashboard" className="rounded-lg p-1.5 text-muted hover:bg-panel-2 hover:text-white">
+        <ArrowLeft className="h-4 w-4" />
+      </button>
+      <div className="min-w-0 flex-1 truncate font-medium">{name}</div>
+
+      <div className="hidden items-center rounded-lg border border-line p-0.5 md:flex">
+        {VIEW_MODES.map(({ key, label, icon: Icon }) => (
+          <button
+            key={key}
+            onClick={() => onViewMode(key)}
+            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition ${
+              viewMode === key ? "bg-panel-2 text-white" : "text-muted hover:text-white"
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="hidden items-center gap-0.5 md:flex">
+        <ToggleButton active={showExplorer} onClick={() => onToggle("explorer")} title="Toggle explorer" icon={PanelLeft} />
+        <ToggleButton active={showTerminal} onClick={() => onToggle("terminal")} title="Toggle terminal" icon={PanelBottom} />
+        <ToggleButton active={showChat} onClick={() => onToggle("chat")} title="Toggle AI chat" icon={PanelRight} />
+      </div>
+
+      <button
+        onClick={() => onLeave("/plan")}
+        title="AI credits"
+        className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-xs text-slate-300 hover:border-amber-400/50"
+      >
+        <Coins className="h-3.5 w-3.5 text-amber-400" />
+        {credits}
+      </button>
+    </header>
+  );
+});
+
+const MobileNav = memo(function MobileNav({ active, onSelect }) {
+  return (
+    <nav className="grid shrink-0 grid-cols-5 border-t border-line bg-panel">
+      {MOBILE_TABS.map(({ key, label, icon: Icon }) => (
+        <button
+          key={key}
+          onClick={() => onSelect(key)}
+          className={`flex flex-col items-center gap-0.5 py-2 text-[11px] ${active === key ? "text-accent" : "text-muted"}`}
+        >
+          <Icon className="h-4 w-4" />
+          {label}
+        </button>
+      ))}
+    </nav>
+  );
+});
 
 export default function ProjectPage() {
   const { id: projectId } = useParams();
@@ -172,6 +256,11 @@ export default function ProjectPage() {
   const isDesktop = useMediaQuery("(min-width: 768px)");
 
   const [compareId, setCompareId] = useState(null);
+  const togglePanel = useCallback((panel) => {
+    if (panel === "explorer") setShowExplorer((v) => !v);
+    else if (panel === "terminal") setShowTerminal((v) => !v);
+    else if (panel === "chat") setShowChat((v) => !v);
+  }, []);
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -345,22 +434,28 @@ export default function ProjectPage() {
     [applyTabs, selectTab]
   );
 
-  function removeTab(id) {
-    const current = tabsRef.current;
-    const index = current.findIndex((t) => t.id === id);
-    if (index < 0) return;
-    clearAutosave(id);
-    const next = current.filter((t) => t.id !== id);
-    applyTabs(() => next);
-    if (activeIdRef.current === id) setActiveId(next[Math.min(index, next.length - 1)]?.id ?? null);
-  }
+  const removeTab = useCallback(
+    (id) => {
+      const current = tabsRef.current;
+      const index = current.findIndex((t) => t.id === id);
+      if (index < 0) return;
+      clearAutosave(id);
+      const next = current.filter((t) => t.id !== id);
+      applyTabs(() => next);
+      if (activeIdRef.current === id) setActiveId(next[Math.min(index, next.length - 1)]?.id ?? null);
+    },
+    [applyTabs, clearAutosave]
+  );
 
-  function closeTab(id) {
-    const tab = tabsRef.current.find((t) => t.id === id);
-    if (!tab) return;
-    if (isDirty(tab) && !window.confirm(`Discard unsaved changes to ${tab.name}?`)) return;
-    removeTab(id);
-  }
+  const closeTab = useCallback(
+    (id) => {
+      const tab = tabsRef.current.find((t) => t.id === id);
+      if (!tab) return;
+      if (isDirty(tab) && !window.confirm(`Discard unsaved changes to ${tab.name}?`)) return;
+      removeTab(id);
+    },
+    [removeTab]
+  );
 
   // If the active tab disappears (deleted by the AI or from the explorer), fall back to another one.
   useEffect(() => {
@@ -506,7 +601,7 @@ export default function ProjectPage() {
     [navigate]
   );
 
-  async function handleCreate(type, parentId, name) {
+  const handleCreate = useCallback(async (type, parentId, name) => {
     try {
       const created =
         type === "folder" ? await createFolder({ projectId, parentId, name }) : await createFile({ projectId, parentId, name });
@@ -517,9 +612,9 @@ export default function ProjectPage() {
       toast.error(errorMessage(err, `Could not create the ${type}`));
       return false;
     }
-  }
+  }, [projectId, reloadTree, openFile]);
 
-  async function handleRename(node, name) {
+  const handleRename = useCallback(async (node, name) => {
     try {
       const updated = await updateFile(node._id, { name });
       await reloadTree();
@@ -534,9 +629,9 @@ export default function ProjectPage() {
       toast.error(errorMessage(err, "Could not rename"));
       return false;
     }
-  }
+  }, [reloadTree, applyTabs]);
 
-  async function handleDelete(node) {
+  const handleDelete = useCallback(async (node) => {
     const what = node.type === "folder" ? `the folder "${node.name}" and everything in it` : `"${node.name}"`;
     if (!window.confirm(`Delete ${what}?`)) return;
     try {
@@ -548,7 +643,8 @@ export default function ProjectPage() {
     } catch (err) {
       toast.error(errorMessage(err, "Could not delete"));
     }
-  }
+  }, [applyTabs, reloadTree]);
+  const refreshTree = useCallback(() => reloadTree().catch(() => toast.error("Could not refresh")), [reloadTree]);
 
   // The AI changed files: refresh the tree (debounced), reload untouched open tabs, flag edited ones
   // as conflicts, and handle deleted ones. ids === null means "unknown": re-check every open tab.
@@ -592,7 +688,7 @@ export default function ProjectPage() {
   useEffect(() => () => clearTimeout(aiTimer.current), []);
 
   // Conflict banner: take the server's version.
-  function reloadTheirs(id) {
+  const reloadTheirs = useCallback((id) => {
     clearAutosave(id);
     setCompareId(null);
     applyTabs((prev) =>
@@ -602,16 +698,16 @@ export default function ProjectPage() {
           : t
       )
     );
-  }
+  }, [applyTabs, clearAutosave]);
 
   // Conflict banner: overwrite the server's version with this tab.
-  function keepMine(id) {
+  const keepMine = useCallback((id) => {
     setCompareId(null);
     saveTab(id, { force: true });
-  }
+  }, [saveTab]);
 
   // Deleted banner: create the file again (same name, same folder if it still exists, else the root).
-  async function saveAsNewFile(id) {
+  const saveAsNewFile = useCallback(async (id) => {
     const tab = tabsRef.current.find((t) => t.id === id);
     if (!tab?.deleted || tab.saving) return;
     const folders = new Set();
@@ -655,7 +751,19 @@ export default function ProjectPage() {
       patchTab(id, { saving: false });
       toast.error(errorMessage(err, "Could not save the file"));
     }
-  }
+  }, [projectId, applyTabs, patchTab, scheduleAutosave, reloadTree]);
+
+  // The banner acts on the active tab; these read it when clicked, so they never change.
+  const bannerActions = useMemo(
+    () => ({
+      onReload: () => reloadTheirs(activeIdRef.current),
+      onKeepMine: () => keepMine(activeIdRef.current),
+      onCompare: () => setCompareId((c) => (c === activeIdRef.current ? null : activeIdRef.current)),
+      onSaveAsNew: () => saveAsNewFile(activeIdRef.current),
+      onDiscard: () => removeTab(activeIdRef.current),
+    }),
+    [reloadTheirs, keepMine, saveAsNewFile, removeTab]
+  );
 
   // Live preview: rebuild 500 ms after the last change to the text or the files.
   useEffect(() => {
@@ -668,6 +776,17 @@ export default function ProjectPage() {
   const openFileById = useCallback((id) => openFile({ _id: id }), [openFile]);
   const fileNameOf = useCallback((id) => findNode(treeRef.current, id)?.name, []);
 
+  // Children get only what they display, so a keystroke (which changes tabs) re-renders none of them,
+  // unless it flips a tab's dirty flag. The editor reads the text from tabsRef, and Monaco keeps it.
+  const tabSummaries = useTabSummaries(tabs);
+  const activeSummary = tabSummaries.find((t) => t.id === activeId);
+  const activeTab = tabs.find((t) => t.id === activeId);
+  const editorTab = useMemo(
+    () => (activeTab ? { id: activeTab.id, language: activeTab.language, conflict: activeTab.conflict } : undefined),
+    [activeTab?.id, activeTab?.language, activeTab?.conflict]
+  );
+  const getTabContent = useCallback((id) => tabsRef.current.find((t) => t.id === id)?.content ?? "", []);
+
   if (loading || !project) return <FullScreenLoader label="Opening project…" />;
 
   const explorer = (
@@ -678,29 +797,21 @@ export default function ProjectPage() {
       onCreate={handleCreate}
       onRename={handleRename}
       onDelete={handleDelete}
-      onRefresh={() => reloadTree().catch(() => toast.error("Could not refresh"))}
+      onRefresh={refreshTree}
     />
   );
-  const activeTab = tabs.find((t) => t.id === activeId);
   const editor = (
     <>
-      {tabs.length > 0 && <EditorTabs tabs={tabs} activeId={activeId} onSelect={selectTab} onClose={closeTab} onSave={manualSave} />}
-      <ConflictBanner
-        tab={activeTab}
-        comparing={compareId === activeId}
-        onReload={() => reloadTheirs(activeId)}
-        onKeepMine={() => keepMine(activeId)}
-        onCompare={() => setCompareId((c) => (c === activeId ? null : activeId))}
-        onSaveAsNew={() => saveAsNewFile(activeId)}
-        onDiscard={() => removeTab(activeId)}
-      />
+      {tabs.length > 0 && <EditorTabs tabs={tabSummaries} activeId={activeId} onSelect={selectTab} onClose={closeTab} onSave={manualSave} />}
+      <ConflictBanner tab={activeSummary} comparing={compareId === activeId} {...bannerActions} />
       <div className="min-h-0 flex-1">
         <CodeEditor
-          tab={activeTab}
+          tab={editorTab}
+          getContent={getTabContent}
           onChange={changeTab}
           onSave={manualSave}
           onMonaco={handleMonaco}
-          compare={compareId === activeId && Boolean(activeTab?.conflict)}
+          compare={compareId === activeId && Boolean(editorTab?.conflict)}
         />
       </div>
     </>
@@ -741,43 +852,17 @@ export default function ProjectPage() {
 
   return (
     <div className="flex h-full flex-col">
-      {/* Top bar */}
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-panel px-2 sm:px-3">
-        <button onClick={() => leave("/dashboard")} title="Back to dashboard" className="rounded-lg p-1.5 text-muted hover:bg-panel-2 hover:text-white">
-          <ArrowLeft className="h-4 w-4" />
-        </button>
-        <div className="min-w-0 flex-1 truncate font-medium">{project.name}</div>
-
-        <div className="hidden items-center rounded-lg border border-line p-0.5 md:flex">
-          {VIEW_MODES.map(({ key, label, icon: Icon }) => (
-            <button
-              key={key}
-              onClick={() => setViewMode(key)}
-              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition ${
-                viewMode === key ? "bg-panel-2 text-white" : "text-muted hover:text-white"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="hidden items-center gap-0.5 md:flex">
-          <ToggleButton active={showExplorer} onClick={() => setShowExplorer((v) => !v)} title="Toggle explorer" icon={PanelLeft} />
-          <ToggleButton active={showTerminal} onClick={() => setShowTerminal((v) => !v)} title="Toggle terminal" icon={PanelBottom} />
-          <ToggleButton active={showChat} onClick={() => setShowChat((v) => !v)} title="Toggle AI chat" icon={PanelRight} />
-        </div>
-
-        <button
-          onClick={() => leave("/plan")}
-          title="AI credits"
-          className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-xs text-slate-300 hover:border-amber-400/50"
-        >
-          <Coins className="h-3.5 w-3.5 text-amber-400" />
-          {credits}
-        </button>
-      </header>
+      <TopBar
+        name={project.name}
+        viewMode={viewMode}
+        onViewMode={setViewMode}
+        showExplorer={showExplorer}
+        showTerminal={showTerminal}
+        showChat={showChat}
+        onToggle={togglePanel}
+        credits={credits}
+        onLeave={leave}
+      />
 
       <div className={isDesktop ? "flex min-h-0 flex-1" : "relative min-h-0 flex-1"}>
         <aside className={panelClass.explorer}>{explorer}</aside>
@@ -795,20 +880,7 @@ export default function ProjectPage() {
         <aside className={panelClass.chat}>{chat}</aside>
       </div>
 
-      {!isDesktop && (
-        <nav className="grid shrink-0 grid-cols-5 border-t border-line bg-panel">
-          {MOBILE_TABS.map(({ key, label, icon: Icon }) => (
-            <button
-              key={key}
-              onClick={() => setMobileTab(key)}
-              className={`flex flex-col items-center gap-0.5 py-2 text-[11px] ${mobileTab === key ? "text-accent" : "text-muted"}`}
-            >
-              <Icon className="h-4 w-4" />
-              {label}
-            </button>
-          ))}
-        </nav>
-      )}
+      {!isDesktop && <MobileNav active={mobileTab} onSelect={setMobileTab} />}
     </div>
   );
 }

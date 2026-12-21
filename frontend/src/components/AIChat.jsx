@@ -126,7 +126,7 @@ const ChangesCard = memo(function ChangesCard({ files, onOpen }) {
  * onNavigate(path), when given, replaces navigate() so the IDE can warn about unsaved changes first.
  * onOpenFile(fileId) opens a file in the editor; fileNameOf(fileId) names a file for the status line.
  */
-export default function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf }) {
+function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf }) {
   const dispatch = useDispatch();
   const routerNavigate = useNavigate();
   const navigate = onNavigate ?? routerNavigate;
@@ -445,3 +445,6 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFi
     </div>
   );
 }
+
+// Memoized: the IDE re-renders on every keystroke, the chat only when its own props change.
+export default memo(AIChat);

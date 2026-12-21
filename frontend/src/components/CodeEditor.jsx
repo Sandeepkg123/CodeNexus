@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import Editor, { DiffEditor } from "@monaco-editor/react";
 import { Code2, Loader2, RotateCcw } from "lucide-react";
 import { loadedMonaco, loadMonaco } from "../utils/monaco.js";
@@ -41,9 +41,10 @@ function useMonacoReady() {
 
 /**
  * Theirs (the server's version, read-only, left) against mine (the tab, editable, right).
- * Edits on the right go into the tab like normal typing.
+ * Edits on the right go into the tab like normal typing, and into the tab's own model, which the
+ * hidden editor keeps (it is uncontrolled, so nothing else would copy them over).
  */
-function ConflictDiff({ tab, onChange }) {
+function ConflictDiff({ tab, content, onChange }) {
   const diffRef = useRef(null);
   const listenerRef = useRef(null);
   const changeRef = useRef(onChange);
@@ -74,16 +75,21 @@ function ConflictDiff({ tab, onChange }) {
     <DiffEditor
       theme="vs-dark"
       original={tab.conflict?.content ?? ""}
-      modified={tab.content}
+      modified={content}
       language={tab.language || "plaintext"}
       keepCurrentOriginalModel
       keepCurrentModifiedModel
       loading={spinner}
       options={DIFF_OPTIONS}
-      onMount={(diff) => {
+      onMount={(diff, monaco) => {
         diffRef.current = diff;
         const modified = diff.getModifiedEditor();
-        listenerRef.current = modified.onDidChangeModelContent(() => changeRef.current(idRef.current, modified.getValue()));
+        listenerRef.current = modified.onDidChangeModelContent(() => {
+          const value = modified.getValue();
+          changeRef.current(idRef.current, value);
+          const own = monaco.editor.getModel(monaco.Uri.parse(idRef.current));
+          if (own && own.getValue() !== value) own.pushEditOperations([], [{ range: own.getFullModelRange(), text: value }], () => null);
+        });
       }}
     />
   );
@@ -91,20 +97,28 @@ function ConflictDiff({ tab, onChange }) {
 
 /**
  * Monaco for the active tab. Ctrl/Cmd+S saves it.
- * Models are keyed by path = tab.id (Monaco URI = monaco.Uri.parse(tab.id)); ProjectPage owns their lifetime
- * through onMonaco(monaco). compare shows the tab's conflict as a diff; the editor stays mounted underneath.
+ * tab: { id, language, conflict }, without the text: the editor is uncontrolled, so typing never re-renders
+ * it. getContent(id) gives the text when a model has to be created. Models are keyed by path = tab.id
+ * (Monaco URI = monaco.Uri.parse(tab.id)); ProjectPage owns their lifetime through onMonaco(monaco) and
+ * sets their text when a tab is reloaded from the server. compare shows the tab's conflict as a diff;
+ * the editor stays mounted underneath.
  */
-export default function CodeEditor({ tab, onChange, onSave, onMonaco, compare = false }) {
+function CodeEditor({ tab, getContent, onChange, onSave, onMonaco, compare = false }) {
   const [monacoState, retryMonaco] = useMonacoReady();
   const saveRef = useRef(onSave);
   const idRef = useRef(tab?.id);
   const monacoRef = useRef(onMonaco);
+  const changeRef = useRef(onChange);
 
   useEffect(() => {
     saveRef.current = onSave;
     idRef.current = tab?.id;
     monacoRef.current = onMonaco;
-  }, [onSave, tab?.id, onMonaco]);
+    changeRef.current = onChange;
+  }, [onSave, tab?.id, onMonaco, onChange]);
+
+  // Stable, so the library doesn't re-subscribe to the model on every render.
+  const handleChange = useCallback((value) => idRef.current && changeRef.current(idRef.current, value ?? ""), []);
 
   // Listen on the whole page (capture phase), so Ctrl+S works wherever focus is
   // and never opens the browser's "Save page" dialog.
@@ -154,8 +168,8 @@ export default function CodeEditor({ tab, onChange, onSave, onMonaco, compare = 
           theme="vs-dark"
           path={tab.id}
           language={tab.language || "plaintext"}
-          value={tab.content}
-          onChange={(value) => onChange(tab.id, value ?? "")}
+          defaultValue={getContent(tab.id)}
+          onChange={handleChange}
           onMount={(_editor, monaco) => monacoRef.current?.(monaco)}
           loading={spinner}
           options={OPTIONS}
@@ -163,9 +177,11 @@ export default function CodeEditor({ tab, onChange, onSave, onMonaco, compare = 
       </div>
       {showDiff && (
         <div className="h-full">
-          <ConflictDiff key={tab.id} tab={tab} onChange={onChange} />
+          <ConflictDiff key={tab.id} tab={tab} content={getContent(tab.id)} onChange={onChange} />
         </div>
       )}
     </>
   );
 }
+
+export default memo(CodeEditor);
