@@ -7,6 +7,7 @@ import toast from "react-hot-toast";
 import FileExplorer from "../components/FileExplorer.jsx";
 import EditorTabs from "../components/EditorTabs.jsx";
 import CodeEditor from "../components/CodeEditor.jsx";
+import ConflictBanner from "../components/ConflictBanner.jsx";
 import Preview from "../components/Preview.jsx";
 import AIChat from "../components/AIChat.jsx";
 import BottomPanel from "../components/BottomPanel.jsx";
@@ -23,8 +24,68 @@ function collectIds(node, out = new Set()) {
   return out;
 }
 
+// Save a dirty tab this long after the last keystroke.
+const AUTOSAVE_MS = 1000;
+
+// rev changes whenever a tab's text is replaced from the server, so its Monaco model gets refreshed.
+let lastRev = 0;
+const nextRev = () => ++lastRev;
+
+const isDirty = (tab) => tab.content !== tab.savedContent;
+const isNewer = (a, b) => Boolean(a && b) && Date.parse(a) > Date.parse(b);
+
+/**
+ * tab: { id, name, language, parentId, content, savedContent, updatedAt, saving, rev,
+ *        conflict: null | { content, updatedAt } (the server's version), deleted: boolean }
+ */
 function toTab(file) {
-  return { id: file._id, name: file.name, language: file.language, content: file.content ?? "", savedContent: file.content ?? "", saving: false };
+  return {
+    id: file._id,
+    name: file.name,
+    language: file.language,
+    parentId: file.parentId ?? null,
+    content: file.content ?? "",
+    savedContent: file.content ?? "",
+    updatedAt: file.updatedAt ?? null,
+    saving: false,
+    conflict: null,
+    deleted: false,
+    rev: nextRev(),
+  };
+}
+
+/** Tabs whose file is gone: clean ones close, dirty ones stay open with the "deleted" banner. */
+function markDeleted(tabs, isGone) {
+  return tabs.flatMap((t) => {
+    if (t.deleted || !isGone(t.id)) return [t];
+    return isDirty(t) ? [{ ...t, deleted: true, conflict: null, saving: false }] : [];
+  });
+}
+
+/** Fold a fresh server copy of a file into its tab, without ever overwriting unsaved edits. */
+function mergeServerFile(tab, file) {
+  if (tab.deleted) return tab;
+  const server = { content: file.content ?? "", updatedAt: file.updatedAt ?? null };
+  const meta = { name: file.name ?? tab.name, language: file.language ?? tab.language, parentId: file.parentId ?? tab.parentId };
+  // Nothing new since we loaded or saved it, or since the conflict already shown.
+  if (server.updatedAt && (server.updatedAt === tab.updatedAt || server.updatedAt === tab.conflict?.updatedAt)) return { ...tab, ...meta };
+  if (!isDirty(tab)) {
+    if (server.content === tab.content) return { ...tab, ...meta, updatedAt: server.updatedAt, conflict: null };
+    return { ...toTab(file), saving: tab.saving };
+  }
+  // Same text as what the edits started from (only the timestamp moved): the edits still apply.
+  if (server.content === tab.savedContent) return { ...tab, ...meta, updatedAt: server.updatedAt, conflict: null };
+  // Someone else made exactly the same change.
+  if (server.content === tab.content) return { ...tab, ...meta, savedContent: server.content, updatedAt: server.updatedAt, conflict: null };
+  return { ...tab, ...meta, conflict: server };
+}
+
+/** The tree with one file's content replaced, so the preview shows a save without refetching the tree. */
+function patchTreeContent(nodes, id, content) {
+  return nodes.map((n) => {
+    if (n._id === id) return { ...n, content };
+    return n.children?.length ? { ...n, children: patchTreeContent(n.children, id, content) } : n;
+  });
 }
 
 function ToggleButton({ active, onClick, title, icon: Icon }) {
@@ -72,8 +133,61 @@ export default function ProjectPage() {
   const [mobileTab, setMobileTab] = useState("ai");
   const isDesktop = useMediaQuery("(min-width: 768px)");
 
+  const [compareId, setCompareId] = useState(null);
+
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const treeRef = useRef(tree);
+  treeRef.current = tree;
+  // The load effect below must re-run only for a new project: its cleanup saves and frees models.
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+
+  // Every tab change goes through here: the ref is updated at once (callbacks read it before the next
+  // render, e.g. Ctrl+S right after typing), then React state. Updaters must stay pure.
+  const applyTabs = useCallback((updater) => {
+    tabsRef.current = updater(tabsRef.current);
+    setTabs(updater);
+  }, []);
+  const patchTab = useCallback(
+    (id, patch) => applyTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t))),
+    [applyTabs]
+  );
+
+  // Monaco models, keyed by tab id. CodeEditor hands over the monaco instance when the editor mounts.
+  const monacoRef = useRef(null);
+  const handleMonaco = useCallback((monaco) => {
+    monacoRef.current = monaco;
+  }, []);
+  const modelRevs = useRef(new Map()); // tab id -> the rev its model was last checked at
+  const modelFor = useCallback((id) => {
+    const monaco = monacoRef.current;
+    return monaco ? monaco.editor.getModel(monaco.Uri.parse(id)) : null;
+  }, []);
+
+  // Autosave timers and in-flight saves, per tab id. saveTabRef lets timers call the latest saveTab.
+  const autosaveTimers = useRef(new Map());
+  const savesInFlight = useRef(new Map());
+  const saveTabRef = useRef(null);
+  const clearAutosave = useCallback((id) => {
+    clearTimeout(autosaveTimers.current.get(id));
+    autosaveTimers.current.delete(id);
+  }, []);
+  const scheduleAutosave = useCallback(
+    (id) => {
+      clearAutosave(id);
+      autosaveTimers.current.set(
+        id,
+        setTimeout(() => {
+          autosaveTimers.current.delete(id);
+          saveTabRef.current?.(id);
+        }, AUTOSAVE_MS)
+      );
+    },
+    [clearAutosave]
+  );
 
   // Bumped after every file change, so the terminal re-syncs its copy of the project.
   const [filesVersion, setFilesVersion] = useState(0);
@@ -89,7 +203,7 @@ export default function ProjectPage() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setTabs([]);
+    applyTabs(() => []);
     setActiveId(null);
     (async () => {
       try {
@@ -105,38 +219,79 @@ export default function ProjectPage() {
       } catch (err) {
         if (cancelled) return;
         toast.error(err.response?.status === 404 ? "Project not found" : errorMessage(err, "Could not open the project"));
-        navigate("/dashboard", { replace: true });
+        navigateRef.current("/dashboard", { replace: true });
       } finally {
         if (!cancelled) setLoading(false);
       }
     })();
     return () => {
       cancelled = true;
+      // Leaving the project (Back button included): send whatever still waits for autosave,
+      // then free this project's Monaco models.
+      for (const id of autosaveTimers.current.keys()) clearAutosave(id);
+      for (const t of tabsRef.current) if (isDirty(t) && !t.conflict && !t.deleted) saveTabRef.current?.(t.id);
+      for (const id of modelRevs.current.keys()) modelFor(id)?.dispose();
+      modelRevs.current.clear();
       dispatch(setCurrentProject(null));
     };
-  }, [projectId, dispatch, navigate]);
+  }, [projectId, dispatch, applyTabs, clearAutosave, modelFor]);
 
-  const openFile = useCallback(async (node) => {
-    setMobileTab("code");
-    if (tabsRef.current.some((t) => t.id === node._id)) return setActiveId(node._id);
-    try {
-      const file = await getFile(node._id);
-      setTabs((prev) => (prev.some((t) => t.id === file._id) ? prev : [...prev, toTab(file)]));
-      setActiveId(file._id);
-    } catch (err) {
-      toast.error(errorMessage(err, "Could not open the file"));
+  // Keep Monaco models in step with the tabs: dispose the models of closed tabs, and give a model
+  // fresh text when its tab was (re)loaded from the server. This runs after CodeEditor has switched
+  // its path, so a model is never disposed while the editor still shows it.
+  useEffect(() => {
+    const revs = modelRevs.current;
+    const open = new Set(tabs.map((t) => t.id));
+    for (const id of [...revs.keys()]) {
+      if (open.has(id)) continue;
+      modelFor(id)?.dispose();
+      revs.delete(id);
     }
+    for (const t of tabs) {
+      if (revs.get(t.id) === t.rev) continue;
+      revs.set(t.id, t.rev);
+      const model = modelFor(t.id);
+      if (model && model.getValue() !== t.content) model.setValue(t.content);
+    }
+  }, [tabs, modelFor]);
+
+  // Switching tabs saves the one you're leaving.
+  const selectTab = useCallback((id) => {
+    const previous = activeIdRef.current;
+    if (previous && previous !== id) saveTabRef.current?.(previous);
+    setActiveId(id);
   }, []);
 
-  function closeTab(id) {
+  const openFile = useCallback(
+    async (node) => {
+      setMobileTab("code");
+      if (tabsRef.current.some((t) => t.id === node._id)) return selectTab(node._id);
+      try {
+        const file = await getFile(node._id);
+        applyTabs((prev) => (prev.some((t) => t.id === file._id) ? prev : [...prev, toTab(file)]));
+        selectTab(file._id);
+      } catch (err) {
+        toast.error(errorMessage(err, "Could not open the file"));
+      }
+    },
+    [applyTabs, selectTab]
+  );
+
+  function removeTab(id) {
     const current = tabsRef.current;
     const index = current.findIndex((t) => t.id === id);
-    const tab = current[index];
-    if (!tab) return;
-    if (tab.content !== tab.savedContent && !window.confirm(`Discard unsaved changes to ${tab.name}?`)) return;
+    if (index < 0) return;
+    clearAutosave(id);
     const next = current.filter((t) => t.id !== id);
-    setTabs(next);
-    if (activeId === id) setActiveId(next[Math.min(index, next.length - 1)]?.id ?? null);
+    applyTabs(() => next);
+    if (activeIdRef.current === id) setActiveId(next[Math.min(index, next.length - 1)]?.id ?? null);
+  }
+
+  function closeTab(id) {
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab) return;
+    if (isDirty(tab) && !window.confirm(`Discard unsaved changes to ${tab.name}?`)) return;
+    removeTab(id);
   }
 
   // If the active tab disappears (deleted by the AI or from the explorer), fall back to another one.
@@ -144,27 +299,141 @@ export default function ProjectPage() {
     if (activeId && !tabs.some((t) => t.id === activeId)) setActiveId(tabs[0]?.id ?? null);
   }, [tabs, activeId]);
 
-  const changeTab = useCallback((id, content) => {
-    // Update the ref now, not on the next render: Ctrl+S right after typing must save the new text.
-    tabsRef.current = tabsRef.current.map((t) => (t.id === id ? { ...t, content } : t));
-    setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, content } : t)));
+  const changeTab = useCallback(
+    (id, content) => {
+      // applyTabs updates the ref now, not on the next render: Ctrl+S right after typing must save the new text.
+      applyTabs((prev) => prev.map((t) => (t.id === id && t.content !== content ? { ...t, content } : t)));
+      const tab = tabsRef.current.find((t) => t.id === id);
+      if (tab && isDirty(tab) && !tab.conflict && !tab.deleted) scheduleAutosave(id);
+      else clearAutosave(id);
+    },
+    [applyTabs, scheduleAutosave, clearAutosave]
+  );
+
+  /**
+   * Save a tab. Sends baseUpdatedAt so the server refuses (409 FILE_CHANGED) to overwrite a newer version.
+   * force: "Keep mine" for a conflict tab, based on the version in the conflict.
+   * Resolves true when the tab ends up saved. Concurrent calls for one tab share one request.
+   */
+  const saveTab = useCallback(
+    (id, { force = false, retried = false } = {}) => {
+      const inFlight = savesInFlight.current.get(id);
+      if (inFlight) return force ? inFlight.then(() => saveTabRef.current(id, { force })) : inFlight;
+
+      const tab = tabsRef.current.find((t) => t.id === id);
+      if (!tab || tab.deleted) return Promise.resolve(false);
+      if (!force && (tab.conflict || !isDirty(tab))) return Promise.resolve(!tab.conflict);
+
+      const content = tab.content;
+      const baseUpdatedAt = (force ? tab.conflict?.updatedAt : null) ?? tab.updatedAt ?? undefined;
+      clearAutosave(id);
+      patchTab(id, { saving: true });
+
+      let retry = false;
+      const request = (async () => {
+        try {
+          const updated = await updateFile(id, { content, baseUpdatedAt });
+          const savedAt = updated?.updatedAt ?? null;
+          applyTabs((prev) =>
+            prev.map((t) =>
+              t.id === id
+                ? {
+                    ...t,
+                    savedContent: content,
+                    updatedAt: savedAt ?? t.updatedAt,
+                    saving: false,
+                    // A conflict newer than this save (the AI wrote after it) still needs the user.
+                    conflict: t.conflict && isNewer(t.conflict.updatedAt, savedAt) ? t.conflict : null,
+                  }
+                : t
+            )
+          );
+          setTree((prev) => patchTreeContent(prev, id, content));
+          setFilesVersion((v) => v + 1);
+          // The user kept typing during the request: save the rest after the next pause.
+          const after = tabsRef.current.find((t) => t.id === id);
+          if (after && isDirty(after) && !after.conflict) scheduleAutosave(id);
+          return true;
+        } catch (err) {
+          const status = err.response?.status;
+          const data = err.response?.data;
+          if (status === 409 && data?.code === "FILE_CHANGED") {
+            const current = { content: data.current?.content ?? "", updatedAt: data.current?.updatedAt ?? null };
+            const latest = tabsRef.current.find((t) => t.id === id);
+            if (latest && current.content === content) {
+              // The server already has exactly this text.
+              patchTab(id, { saving: false, savedContent: content, updatedAt: current.updatedAt, conflict: null });
+            } else if (latest && current.content === latest.savedContent && !retried) {
+              // Only the timestamp moved (e.g. a rename): the edits still apply, so save again on the new base.
+              patchTab(id, { saving: false, updatedAt: current.updatedAt, conflict: null });
+              retry = true;
+            } else {
+              patchTab(id, { saving: false, conflict: current });
+              toast.error(`"${tab.name}" was changed elsewhere. Choose which version to keep.`, { id: `conflict-${id}` });
+            }
+          } else if (status === 404) {
+            // Deleted on the server: keep the text and offer "Save as new file".
+            patchTab(id, { saving: false, deleted: true, conflict: null });
+          } else {
+            patchTab(id, { saving: false });
+            // A 401 already shows "session expired". Autosave doesn't retry on its own, so this can't spam.
+            if (status !== 401) toast.error(errorMessage(err, "Could not save the file"), { id: `save-${id}` });
+          }
+          return false;
+        } finally {
+          savesInFlight.current.delete(id);
+        }
+      })();
+      savesInFlight.current.set(id, request);
+      return request.then((ok) => (retry ? saveTabRef.current(id, { retried: true }) : ok));
+    },
+    [applyTabs, patchTab, clearAutosave, scheduleAutosave]
+  );
+  saveTabRef.current = saveTab;
+
+  // Ctrl+S and the Save button: explain why a tab that needs a decision doesn't save.
+  const manualSave = useCallback(
+    (id) => {
+      const tab = tabsRef.current.find((t) => t.id === id);
+      if (tab?.deleted) return toast("This file was deleted. Use \"Save as new file\" to keep your changes.", { id: "save-hint" });
+      if (tab?.conflict) return toast("This file changed elsewhere. Choose \"Reload theirs\" or \"Keep mine\".", { id: "save-hint" });
+      saveTab(id);
+    },
+    [saveTab]
+  );
+
+  // Closing or reloading the browser tab with unsaved edits asks first. Reads the ref, which
+  // changeTab updates synchronously, so even the keystroke just before closing counts.
+  useEffect(() => {
+    function onBeforeUnload(e) {
+      if (!tabsRef.current.some(isDirty)) return;
+      e.preventDefault();
+      e.returnValue = "";
+    }
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, []);
 
-  const saveTab = useCallback(
-    async (id) => {
-      const tab = tabsRef.current.find((t) => t.id === id);
-      if (!tab || tab.content === tab.savedContent || tab.saving) return;
-      setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, saving: true } : t)));
+  // In-app navigation away from the IDE: save what can be saved, and ask only if something is still unsaved.
+  // (The browser's Back button can't be intercepted with <BrowserRouter>; leaving still sends pending saves.)
+  const leaving = useRef(false);
+  const leave = useCallback(
+    async (path) => {
+      if (leaving.current) return;
+      leaving.current = true;
       try {
-        await updateFile(id, { content: tab.content });
-        setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, savedContent: tab.content, saving: false } : t)));
-        reloadTree();
-      } catch (err) {
-        setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, saving: false } : t)));
-        toast.error(errorMessage(err, "Could not save the file"));
+        const saves = Promise.all(
+          tabsRef.current.filter((t) => isDirty(t) && !t.conflict && !t.deleted).map((t) => saveTabRef.current(t.id))
+        );
+        // Don't let a hung request freeze the button: after 3 s, fall through to the prompt.
+        await Promise.race([saves, new Promise((resolve) => setTimeout(resolve, 3000))]);
+        if (tabsRef.current.some(isDirty) && !window.confirm("You have unsaved changes. Leave anyway?")) return;
+        navigate(path);
+      } finally {
+        leaving.current = false;
       }
     },
-    [reloadTree]
+    [navigate]
   );
 
   async function handleCreate(type, parentId, name) {
@@ -184,7 +453,12 @@ export default function ProjectPage() {
     try {
       const updated = await updateFile(node._id, { name });
       await reloadTree();
-      setTabs((prev) => prev.map((t) => (t.id === node._id ? { ...t, name: updated.name, language: updated.language } : t)));
+      // A rename moves updatedAt too; keep it, or the tab's next save would look stale (409).
+      applyTabs((prev) =>
+        prev.map((t) =>
+          t.id === node._id ? { ...t, name: updated.name, language: updated.language, updatedAt: updated.updatedAt ?? t.updatedAt } : t
+        )
+      );
       return true;
     } catch (err) {
       toast.error(errorMessage(err, "Could not rename"));
@@ -198,7 +472,7 @@ export default function ProjectPage() {
     try {
       await deleteFile(node._id);
       const removed = collectIds(node);
-      setTabs((prev) => prev.filter((t) => !removed.has(t.id)));
+      applyTabs((prev) => markDeleted(prev, (id) => removed.has(id)));
       await reloadTree();
       toast.success("Deleted");
     } catch (err) {
@@ -206,39 +480,117 @@ export default function ProjectPage() {
     }
   }
 
-  // The AI changed files: refresh the tree (debounced), reload untouched open tabs, close deleted ones.
+  // The AI changed files: refresh the tree (debounced), reload untouched open tabs, flag edited ones
+  // as conflicts, and handle deleted ones. ids === null means "unknown": re-check every open tab.
   const aiTimer = useRef(null);
   const aiChanged = useRef(new Set());
+  const aiCheckAll = useRef(false);
   const handleAiFilesChanged = useCallback(
     (ids) => {
-      ids.forEach((id) => aiChanged.current.add(id));
+      if (ids == null) aiCheckAll.current = true;
+      else ids.forEach((id) => aiChanged.current.add(id));
       clearTimeout(aiTimer.current);
       aiTimer.current = setTimeout(async () => {
         const changed = aiChanged.current;
+        const checkAll = aiCheckAll.current;
         aiChanged.current = new Set();
+        aiCheckAll.current = false;
         try {
+          // Only tabs open before the tree request can be judged by it.
+          const before = new Set(tabsRef.current.map((t) => t.id));
           const next = await reloadTree();
           const live = new Set();
           next.forEach((n) => collectIds(n, live));
-          setTabs((prev) => prev.filter((t) => live.has(t.id)));
-          for (const tab of tabsRef.current) {
-            if (!changed.has(tab.id) || !live.has(tab.id) || tab.content !== tab.savedContent) continue;
-            const file = await getFile(tab.id);
-            setTabs((prev) => prev.map((t) => (t.id === tab.id ? { ...toTab(file) } : t)));
-          }
+          applyTabs((prev) => markDeleted(prev, (id) => before.has(id) && !live.has(id)));
+
+          const targets = tabsRef.current.filter((t) => !t.deleted && live.has(t.id) && (checkAll || changed.has(t.id)));
+          await Promise.all(
+            targets.map(async ({ id }) => {
+              const file = await getFile(id).catch(() => null);
+              if (!file) return;
+              // Decide inside the updater: a keystroke may have landed while getFile was in flight.
+              applyTabs((prev) => prev.map((t) => (t.id === id ? mergeServerFile(t, file) : t)));
+            })
+          );
         } catch {
           // The next event will retry.
         }
       }, 250);
     },
-    [reloadTree]
+    [reloadTree, applyTabs]
   );
   useEffect(() => () => clearTimeout(aiTimer.current), []);
+
+  // Conflict banner: take the server's version.
+  function reloadTheirs(id) {
+    clearAutosave(id);
+    setCompareId(null);
+    applyTabs((prev) =>
+      prev.map((t) =>
+        t.id === id && t.conflict
+          ? { ...t, content: t.conflict.content, savedContent: t.conflict.content, updatedAt: t.conflict.updatedAt, conflict: null, rev: nextRev() }
+          : t
+      )
+    );
+  }
+
+  // Conflict banner: overwrite the server's version with this tab.
+  function keepMine(id) {
+    setCompareId(null);
+    saveTab(id, { force: true });
+  }
+
+  // Deleted banner: create the file again (same name, same folder if it still exists, else the root).
+  async function saveAsNewFile(id) {
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab?.deleted || tab.saving) return;
+    const folders = new Set();
+    const walk = (nodes) =>
+      nodes.forEach((n) => {
+        if (n.type === "folder") folders.add(String(n._id));
+        if (n.children) walk(n.children);
+      });
+    walk(treeRef.current);
+    const root = treeRef.current[0]?._id ?? null;
+    const parentId = tab.parentId && folders.has(String(tab.parentId)) ? tab.parentId : root;
+    const content = tab.content;
+    patchTab(id, { saving: true });
+    try {
+      const created = await createFile({ projectId, parentId, name: tab.name, content, language: tab.language });
+      applyTabs((prev) =>
+        prev.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                id: created._id,
+                name: created.name ?? t.name,
+                language: created.language ?? t.language,
+                parentId: created.parentId ?? parentId,
+                savedContent: content,
+                updatedAt: created.updatedAt ?? null,
+                saving: false,
+                deleted: false,
+                conflict: null,
+                rev: nextRev(),
+              }
+            : t
+        )
+      );
+      if (activeIdRef.current === id) setActiveId(created._id);
+      const after = tabsRef.current.find((t) => t.id === created._id);
+      if (after && isDirty(after)) scheduleAutosave(created._id);
+      toast.success(`Saved ${created.name ?? tab.name}`);
+      await reloadTree().catch(() => {});
+    } catch (err) {
+      patchTab(id, { saving: false });
+      toast.error(errorMessage(err, "Could not save the file"));
+    }
+  }
 
   // Unsaved editor changes show up in the preview immediately.
   const overrides = useMemo(() => {
     const out = {};
-    for (const t of tabs) if (t.content !== t.savedContent) out[t.id] = t.content;
+    for (const t of tabs) if (isDirty(t) && !t.deleted) out[t.id] = t.content;
     return out;
   }, [tabs]);
 
@@ -255,16 +607,32 @@ export default function ProjectPage() {
       onRefresh={() => reloadTree().catch(() => toast.error("Could not refresh"))}
     />
   );
+  const activeTab = tabs.find((t) => t.id === activeId);
   const editor = (
     <>
-      {tabs.length > 0 && <EditorTabs tabs={tabs} activeId={activeId} onSelect={setActiveId} onClose={closeTab} onSave={saveTab} />}
+      {tabs.length > 0 && <EditorTabs tabs={tabs} activeId={activeId} onSelect={selectTab} onClose={closeTab} onSave={manualSave} />}
+      <ConflictBanner
+        tab={activeTab}
+        comparing={compareId === activeId}
+        onReload={() => reloadTheirs(activeId)}
+        onKeepMine={() => keepMine(activeId)}
+        onCompare={() => setCompareId((c) => (c === activeId ? null : activeId))}
+        onSaveAsNew={() => saveAsNewFile(activeId)}
+        onDiscard={() => removeTab(activeId)}
+      />
       <div className="min-h-0 flex-1">
-        <CodeEditor tab={tabs.find((t) => t.id === activeId)} onChange={changeTab} onSave={saveTab} />
+        <CodeEditor
+          tab={activeTab}
+          onChange={changeTab}
+          onSave={manualSave}
+          onMonaco={handleMonaco}
+          compare={compareId === activeId && Boolean(activeTab?.conflict)}
+        />
       </div>
     </>
   );
   const preview = <Preview tree={tree} overrides={overrides} />;
-  const chat = <AIChat projectId={projectId} onFilesChanged={handleAiFilesChanged} />;
+  const chat = <AIChat projectId={projectId} onFilesChanged={handleAiFilesChanged} onNavigate={leave} />;
 
   // One element tree for both layouts. Toggles and the breakpoint only change classes,
   // so the chat (and an AI request in flight) and the terminal's shell are never unmounted.
@@ -291,7 +659,7 @@ export default function ProjectPage() {
     <div className="flex h-full flex-col">
       {/* Top bar */}
       <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-panel px-2 sm:px-3">
-        <button onClick={() => navigate("/dashboard")} title="Back to dashboard" className="rounded-lg p-1.5 text-muted hover:bg-panel-2 hover:text-white">
+        <button onClick={() => leave("/dashboard")} title="Back to dashboard" className="rounded-lg p-1.5 text-muted hover:bg-panel-2 hover:text-white">
           <ArrowLeft className="h-4 w-4" />
         </button>
         <div className="min-w-0 flex-1 truncate font-medium">{project.name}</div>
@@ -318,7 +686,7 @@ export default function ProjectPage() {
         </div>
 
         <button
-          onClick={() => navigate("/plan")}
+          onClick={() => leave("/plan")}
           title="AI credits"
           className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-xs text-slate-300 hover:border-amber-400/50"
         >

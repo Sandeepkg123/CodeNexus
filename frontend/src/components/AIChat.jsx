@@ -63,11 +63,14 @@ function Bubble({ message }) {
 
 /**
  * Chat with the coding agent. Streams events from POST /api/ai/chat.
- * onFilesChanged(fileIds) runs after each file operation so the IDE can reload the tree and open tabs.
+ * onFilesChanged(fileIds) runs after each file operation so the IDE can reload the tree and open tabs;
+ * onFilesChanged(null) means "something may have changed": reload the tree and re-check every open tab.
+ * onNavigate(path), when given, replaces navigate() so the IDE can warn about unsaved changes first.
  */
-export default function AIChat({ projectId, onFilesChanged }) {
+export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
   const dispatch = useDispatch();
-  const navigate = useNavigate();
+  const routerNavigate = useNavigate();
+  const navigate = onNavigate ?? routerNavigate;
   const { refreshUser } = useAuth();
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");

@@ -15,8 +15,12 @@ export async function createFile({ projectId, parentId, name, content = "", lang
   return data;
 }
 
-export async function updateFile(id, { name, content }) {
-  const { data } = await api.post(`/api/file/update/${id}`, { name, content });
+/**
+ * Rename and/or change a file. baseUpdatedAt is the updatedAt you last loaded or saved:
+ * if the file changed since then, the server answers 409 { code: "FILE_CHANGED", current }.
+ */
+export async function updateFile(id, { name, content, baseUpdatedAt }) {
+  const { data } = await api.post(`/api/file/update/${id}`, { name, content, baseUpdatedAt });
   return data;
 }
 

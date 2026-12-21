@@ -1,13 +1,14 @@
-import { Loader2, Save, X } from "lucide-react";
+import { Loader2, Save, TriangleAlert, X } from "lucide-react";
 import { fileIcon } from "../utils/fileIcons.js";
 
 /**
  * Open-file tabs plus the Save button.
- * tab: { id, name, language, content, savedContent, saving }
+ * tab: { id, name, language, content, savedContent, saving, conflict, deleted }
  */
 export default function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }) {
   const active = tabs.find((t) => t.id === activeId);
   const dirty = active && active.content !== active.savedContent;
+  const blocked = Boolean(active?.conflict || active?.deleted);
 
   return (
     <div className="flex items-stretch border-b border-line bg-panel">
@@ -20,12 +21,14 @@ export default function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }
               key={tab.id}
               onClick={() => onSelect(tab.id)}
               onAuxClick={(e) => e.button === 1 && onClose(tab.id)}
+              title={tab.deleted ? "Deleted: your changes aren't saved" : tab.conflict ? "Changed elsewhere: choose which version to keep" : undefined}
               className={`group flex shrink-0 cursor-pointer items-center gap-2 border-r border-line px-3 py-2 text-sm ${
                 tab.id === activeId ? "bg-canvas text-white" : "text-muted hover:text-slate-200"
               }`}
             >
               <Icon className={`h-4 w-4 ${color}`} />
-              <span className="max-w-40 truncate">{tab.name}</span>
+              <span className={`max-w-40 truncate ${tab.deleted ? "text-red-300/80 line-through" : ""}`}>{tab.name}</span>
+              {tab.conflict && !tab.deleted && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />}
               <button
                 onClick={(e) => {
                   e.stopPropagation();
@@ -43,12 +46,12 @@ export default function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }
       </div>
       <button
         onClick={() => active && onSave(active.id)}
-        disabled={!dirty || active?.saving}
-        title="Save (Ctrl+S)"
+        disabled={!dirty || active?.saving || blocked}
+        title="Save (Ctrl+S). Changes also save automatically."
         className="flex shrink-0 items-center gap-1.5 border-l border-line px-3 text-sm text-muted transition hover:text-white disabled:opacity-40"
       >
         {active?.saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-        <span className="hidden sm:inline">Save</span>
+        <span className="hidden sm:inline">{active?.saving ? "Saving…" : dirty || blocked ? "Save" : "Saved"}</span>
       </button>
     </div>
   );
