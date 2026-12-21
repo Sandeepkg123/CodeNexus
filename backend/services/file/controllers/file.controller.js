@@ -49,6 +49,21 @@ async function resolveParent(owner, projectId, parentId) {
   return parent;
 }
 
+/** Optional baseUpdatedAt for stale-save protection: null when absent, a Date otherwise. */
+function parseBaseUpdatedAt(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const date = typeof raw === "string" ? new Date(raw) : null;
+  if (!date || Number.isNaN(date.getTime())) {
+    throw new HttpError(400, "baseUpdatedAt must be an ISO date string");
+  }
+  return date;
+}
+
+// The errorHandler only sends { message, code }, so this 409 is sent directly.
+function fileChanged(res, current) {
+  return res.status(409).json({ message: "This file changed since you opened it", code: "FILE_CHANGED", current });
+}
+
 function duplicateName(err) {
   if (err?.code === 11000) {
     return new HttpError(409, "A file or folder with this name already exists here", "DUPLICATE_NAME");
@@ -125,36 +140,69 @@ export async function createFile(req, res, next) {
   }
 }
 
-// POST /update/:id  { name?, content? }
+// POST /update/:id  { name?, content?, baseUpdatedAt? }
+// baseUpdatedAt (optional) is the updatedAt the editor loaded. When it no
+// longer matches (the AI or another tab saved in between), nothing is written
+// and the answer is 409 FILE_CHANGED with the current file. The AI's edit_file
+// sends it; create_file and update_file (full rewrites) don't, so they keep
+// last-write-wins.
 export async function updateFile(req, res, next) {
   try {
     const owner = requireUserId(req);
     const { id } = req.params;
     if (!isValidId(id)) throw fileNotFound();
+    const base = parseBaseUpdatedAt(req.body?.baseUpdatedAt);
 
     const node = await File.findOne({ _id: id, owner, ...live });
     if (!node) throw fileNotFound();
+    if (base && node.updatedAt.getTime() !== base.getTime()) return fileChanged(res, node);
 
+    const changes = {};
     if (req.body?.name !== undefined) {
       const name = cleanName(req.body.name);
       if (name !== node.name) {
-        node.name = name;
+        changes.name = name;
         if (node.type === "file") {
-          node.extension = extensionOf(name);
-          node.language = languageOf(name);
+          changes.extension = extensionOf(name);
+          changes.language = languageOf(name);
         }
       }
     }
     if (req.body?.content !== undefined) {
       if (node.type === "folder") throw new HttpError(400, "Folders have no content");
-      node.content = cleanContent(req.body.content);
-      node.size = Buffer.byteLength(node.content, "utf8");
+      const content = cleanContent(req.body.content);
+      if (content !== node.content) {
+        changes.content = content;
+        changes.size = Buffer.byteLength(content, "utf8");
+      }
+    }
+    // Nothing changed: no write, so updatedAt stays and the editor's base stays valid.
+    if (!Object.keys(changes).length) return res.json(node);
+
+    if (!base) {
+      node.set(changes);
+      await node.save().catch((err) => {
+        throw duplicateName(err);
+      });
+      return res.json(node);
     }
 
-    await node.save().catch((err) => {
-      throw duplicateName(err);
-    });
-    return res.json(node);
+    // Compare-and-set on updatedAt, so a write that lands between the read
+    // above and this update can't be overwritten.
+    const updated = await File.findOneAndUpdate(
+      { _id: id, owner, ...live, updatedAt: base },
+      { $set: changes },
+      { returnDocument: "after" }
+    )
+      .lean()
+      .catch((err) => {
+        throw duplicateName(err);
+      });
+    if (updated) return res.json(updated);
+
+    const current = await File.findOne({ _id: id, owner, ...live }).lean();
+    if (!current) throw fileNotFound();
+    return fileChanged(res, current);
   } catch (err) {
     next(err);
   }
