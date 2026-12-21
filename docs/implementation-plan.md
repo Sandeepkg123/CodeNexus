@@ -21,6 +21,7 @@
 | 8 Payment + Plan | Done | real Razorpay test checkout (card + OTP): order, verify, 500 credits added once, payment `paid` in Atlas. Earlier: signature, idempotency, `CREDITS_PENDING` retry, concurrency | — |
 | 9 Responsive | Done | no horizontal scroll at 360, 768 and 1280 px; drawer; mobile IDE tabs | — |
 | 10 Docker | Done | all seven images build, run as `node`, contain no `.env`; `--profile full` end to end | — |
+| Improvement pass (A–E) | Done | **A** atomic credits with a payment reconcile job, autosave + conflict banner (409 `FILE_CHANGED`), session-expired handling, per-user workspaces, roots created server-side; **B** streamed chat (first status at once, real models), `edit_file`, paged `get_file`, refunds for empty or stopped runs; **C** preview debounce + CSS hot-swap, render isolation, resizable panels, Ctrl+P, search in files, format on save, moving files and folders, terminal reattach (same PID after a reload), partial and two-way sync; **D** main entry 571 → 7.6 kB (+ 358 kB vendor), dashboard skeletons and cache, plain-language errors, low-credit warning, keyboard access; **E** graceful shutdown, health checks, rate limits, cascade delete, race-free caches. Browser E2E on the dev stack and on `--profile full` with Atlas. | Decide whether to enable the 30-day purge of soft-deleted files (`services/file/lib/purge.js`, not wired) |
 | 11 AWS | Not started | — | AWS account and credentials |
 | 12 Hardening | Not started | — | — |
 
