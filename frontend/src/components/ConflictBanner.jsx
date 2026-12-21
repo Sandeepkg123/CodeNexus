@@ -5,7 +5,7 @@ const BUTTON = "rounded border px-2 py-0.5 font-medium transition disabled:opaci
 
 /**
  * Slim bar above the editor for a tab that needs a decision:
- * - tab.conflict: the file changed on the server (the AI, or another tab) while this tab had unsaved edits.
+ * - tab.conflict: the file changed on the server (the AI, a shell edit, or another tab) while this tab had unsaved edits.
  * - tab.deleted: the file was deleted while this tab had unsaved edits.
  * tab is the active tab's summary ({ conflict, deleted, saving } are booleans).
  */
@@ -31,7 +31,7 @@ function ConflictBanner({ tab, comparing, onReload, onKeepMine, onCompare, onSav
   return (
     <div className="flex flex-wrap items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200">
       <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-      <span className="min-w-0 flex-1">This file was changed by the AI (or elsewhere).</span>
+      <span className="min-w-0 flex-1">This file was changed outside this tab (by the AI, the terminal or another tab).</span>
       <button onClick={onReload} disabled={tab.saving} className={`${BUTTON} border-amber-400/40 hover:bg-amber-500/20`}>
         Reload theirs
       </button>

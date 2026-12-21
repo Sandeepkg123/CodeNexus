@@ -389,7 +389,9 @@ export default function ProjectPage() {
   );
 
   // Bumped after every file change, so the terminal re-syncs its copy of the project.
-  const [filesVersion, setFilesVersion] = useState(0);
+  // Re-syncs the terminal's copy of the project: key changes on every change; ids lists what a save
+  // changed (only those are synced), undefined means the whole project.
+  const [terminalSync, setTerminalSync] = useState({ key: 0, ids: undefined });
 
   // Preview input: a snapshot of the tree and the unsaved text, taken 500 ms after the last change, or
   // only on save (Ctrl+S, the Save button) and when files change outside the editor when previewOnSave is on.
@@ -420,7 +422,7 @@ export default function ProjectPage() {
   const reloadTree = useCallback(async () => {
     const next = await getTree(projectId);
     applyTree(next);
-    setFilesVersion((v) => v + 1);
+    setTerminalSync((s) => ({ key: s.key + 1, ids: undefined }));
     // Files changed outside the editor (the AI, create, rename, delete): show it in either preview mode.
     if (previewOnSaveRef.current) refreshPreview();
     return next;
@@ -595,7 +597,7 @@ export default function ProjectPage() {
             )
           );
           applyTree((prev) => patchTreeContent(prev, id, content));
-          setFilesVersion((v) => v + 1);
+          setTerminalSync((s) => ({ key: s.key + 1, ids: [id] }));
           // The user kept typing during the request: save the rest after the next pause.
           const after = tabsRef.current.find((t) => t.id === id);
           if (after && isDirty(after) && !after.conflict) scheduleAutosave(id);
@@ -778,7 +780,7 @@ export default function ProjectPage() {
   const handleMove = useCallback(async (node, parentId) => {
     try {
       await moveFile(node._id, parentId);
-      await reloadTree(); // also re-syncs the terminal (filesVersion) and the preview
+      await reloadTree(); // also re-syncs the terminal and refreshes the preview
     } catch (err) {
       toast.error(errorMessage(err, `Could not move "${node.name}"`));
       reloadTree().catch(() => {});
@@ -786,7 +788,7 @@ export default function ProjectPage() {
   }, [reloadTree]);
   const refreshTree = useCallback(() => reloadTree().catch(() => toast.error("Could not refresh")), [reloadTree]);
 
-  // The AI changed files: refresh the tree (debounced), reload untouched open tabs, flag edited ones
+  // The AI or the terminal changed files: refresh the tree (debounced), reload untouched open tabs, flag edited ones
   // as conflicts, and handle deleted ones. ids === null means "unknown": re-check every open tab.
   const aiTimer = useRef(null);
   const aiChanged = useRef(new Set());
@@ -1063,7 +1065,7 @@ export default function ProjectPage() {
             <div className={panelClass.preview}>{previewVisible && preview}</div>
           </div>
           <div className={panelClass.terminal} style={isDesktop ? { height: size("terminal") } : undefined}>
-            <BottomPanel syncKey={filesVersion} />
+            <BottomPanel syncKey={terminalSync.key} changedIds={terminalSync.ids} onFilesChanged={handleAiFilesChanged} />
             {handle("terminal", { axis: "y", sign: -1, label: "Resize terminal", className: "-top-1" })}
           </div>
         </div>
