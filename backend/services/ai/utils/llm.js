@@ -7,6 +7,7 @@
 // Both providers speak the OpenAI chat-completions API, so each model is a
 // ChatOpenAI pointed at the provider's base URL. When a model fails, the next
 // one in the chain answers the same agent step (see FallbackChatModel).
+import { AIMessage } from "@langchain/core/messages";
 import { ChatOpenAI } from "@langchain/openai";
 import { createMockModel } from "./mockLlm.js";
 
@@ -32,6 +33,11 @@ const PROVIDERS = {
 export const LLM_PROVIDER = (process.env.LLM_PROVIDER || "omniroute,groq").toLowerCase();
 const PROVIDER_NAMES = LLM_PROVIDER.split(",").map((p) => p.trim()).filter(Boolean);
 const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 120_000;
+// Replies are streamed. A model must send its first chunk within
+// LLM_FIRST_CHUNK_MS, and may then pause at most LLM_IDLE_CHUNK_MS between
+// chunks; otherwise it counts as a timeout and the next provider answers.
+const LLM_FIRST_CHUNK_MS = Number(process.env.LLM_FIRST_CHUNK_MS) || 30_000;
+const LLM_IDLE_CHUNK_MS = Number(process.env.LLM_IDLE_CHUNK_MS) || 60_000;
 
 // How long a failed model (or provider) moves to the back of the chain.
 const COOLDOWN_MODEL_BROKEN_MS = 10 * 60_000; // missing model, unsupported request shape
@@ -86,7 +92,68 @@ export function classifyLlmError(err, signal) {
   // Groq checks tool arguments itself and rejects one bad generation with
   // 400 tool_use_failed. The model works, so don't park it for long.
   if (status === 429 || status >= 500 || err?.code === "tool_use_failed") return "transient";
+  // OmniRoute sometimes answers a perfectly good request with a bare 400 (no
+  // error body); the same request works seconds later. Only a 400 that says
+  // what is wrong means the model can't serve it.
+  if (status === 400 && err?.error == null && /no body/i.test(String(err?.message))) return "transient";
   return "model"; // 400, 403, 404, 422: this model can't serve the request
+}
+
+/**
+ * Run one model as a stream and return the whole reply as one AIMessage.
+ * Streaming lets LangGraph's "messages" mode forward each chunk to the
+ * browser (through the callbacks in options), and lets a watchdog give up on
+ * a model that stops sending. Stubs without stream() are simply invoked.
+ */
+export async function streamToMessage(runnable, messages, options = {}, timing = {}) {
+  if (typeof runnable.stream !== "function") return runnable.invoke(messages, options);
+  const firstChunkMs = timing.firstChunkMs ?? LLM_FIRST_CHUNK_MS;
+  const idleChunkMs = timing.idleChunkMs ?? LLM_IDLE_CHUNK_MS;
+
+  const watchdog = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, watchdog.signal]) : watchdog.signal;
+  let timer;
+  let stalled = null;
+  const arm = (ms, reason) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      stalled = reason;
+      watchdog.abort();
+    }, ms);
+  };
+
+  let full = null;
+  arm(firstChunkMs, `no reply within ${Math.round(firstChunkMs / 1000)} s`);
+  try {
+    const stream = await runnable.stream(messages, { ...options, signal });
+    for await (const chunk of stream) {
+      arm(idleChunkMs, `stream stalled for ${Math.round(idleChunkMs / 1000)} s`);
+      full = full ? full.concat(chunk) : chunk;
+    }
+  } catch (err) {
+    if (stalled && !options.signal?.aborted) {
+      const timeout = new Error(`LLM ${stalled}`);
+      timeout.name = "TimeoutError"; // no HTTP status: treated as the provider being down
+      throw timeout;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!full) {
+    const empty = new Error("LLM returned an empty stream");
+    empty.name = "EmptyStreamError";
+    throw empty;
+  }
+  return new AIMessage({
+    id: full.id,
+    content: full.content,
+    tool_calls: full.tool_calls ?? [],
+    invalid_tool_calls: full.invalid_tool_calls ?? [],
+    additional_kwargs: full.additional_kwargs ?? {},
+    response_metadata: full.response_metadata ?? {},
+    usage_metadata: full.usage_metadata,
+  });
 }
 
 const describeError = (err) =>
@@ -98,11 +165,12 @@ const describeError = (err) =>
  * where model is anything with bindTools() (a ChatOpenAI, or a test stub).
  */
 export class FallbackChatModel {
-  constructor(entries, { now = () => Date.now(), log = console } = {}) {
+  constructor(entries, { now = () => Date.now(), log = console, timing = {} } = {}) {
     if (!entries.length) throw new Error("FallbackChatModel needs at least one model");
     this.entries = entries;
     this.now = now;
     this.log = log;
+    this.timing = timing; // { firstChunkMs, idleChunkMs } overrides, for tests
     this.cooldownUntil = new Map(); // "provider:model" or "provider:*" -> timestamp
   }
 
@@ -137,12 +205,13 @@ export class FallbackChatModel {
     const failures = [];
     const skippedProviders = new Set();
     const order = this.order();
+    let rateLimited = 0;
 
     for (let i = 0; i < order.length; i++) {
       const entry = order[i];
       if (skippedProviders.has(entry.provider)) continue;
       try {
-        const response = await bound.get(entry.name).invoke(messages, options);
+        const response = await streamToMessage(bound.get(entry.name), messages, options, this.timing);
         if (failures.length) this.log.log(`[ai] answered by ${entry.name} after ${failures.length} failed model(s)`);
         return response;
       } catch (err) {
@@ -150,6 +219,7 @@ export class FallbackChatModel {
         if (kind === "abort" || kind === "request") throw err;
 
         failures.push(`${entry.name} → ${describeError(err)}`);
+        if (err?.status === 429) rateLimited++;
         if (kind === "provider") {
           skippedProviders.add(entry.provider);
           this.coolDown(`${entry.provider}:*`, COOLDOWN_TRANSIENT_MS);
@@ -164,6 +234,8 @@ export class FallbackChatModel {
 
     const error = new Error(`All LLM models failed: ${failures.join("; ")}`);
     error.name = "LlmChainError";
+    // Every model that answered at all said "slow down": tell the user to wait, not that it broke.
+    error.allBusy = rateLimited > 0 && rateLimited === failures.length;
     throw error;
   }
 }
@@ -178,6 +250,9 @@ export function createOpenAiCompatible({ model, baseURL, apiKey }) {
     // LangChain switches some model names to the Responses API on its own.
     // OmniRoute and Groq are used through chat completions only.
     useResponsesApi: false,
+    // Replies are streamed. OmniRoute answers a streamed request that has tools
+    // with a bare 400 when stream_options.include_usage is set, so don't ask for usage.
+    streamUsage: false,
     // No temperature: some reasoning models reject any value but the default.
     configuration: { baseURL, defaultHeaders: { "X-Title": "CodeNexus" } },
   });
