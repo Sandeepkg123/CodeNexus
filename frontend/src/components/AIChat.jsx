@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { Bot, CircleAlert, Loader2, Send, Sparkles, Square, User } from "lucide-react";
 
 import ToolBadge, { TOOL_META } from "./ToolBadge.jsx";
-import { SERVER_URL } from "../utils/axios.js";
+import { SERVER_URL, notifySessionExpired } from "../utils/axios.js";
 import { readEventStream } from "../utils/sse.js";
 import { setCredits } from "../redux/userSlice.js";
 import { useAuth } from "../hooks/useAuth.js";
@@ -137,6 +137,11 @@ export default function AIChat({ projectId, onFilesChanged }) {
         signal: controller.signal,
       });
 
+      if (res.status === 401) {
+        notifySessionExpired();
+        push({ role: "error", content: "Your session expired. Please sign in again." });
+        return;
+      }
       if (!res.ok || !res.headers.get("content-type")?.includes("text/event-stream")) {
         const body = await res.json().catch(() => ({}));
         if (body.code === "INSUFFICIENT_CREDITS") {

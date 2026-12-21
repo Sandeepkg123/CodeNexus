@@ -7,6 +7,7 @@ import { getMe } from "../features/me.js";
 import { logout as logoutRequest } from "../features/logout.js";
 import { signOutOfFirebase } from "../utils/firebase.js";
 import { clearUser, setUserData } from "../redux/userSlice.js";
+import { resetProjects } from "../redux/projectSlice.js";
 
 /** Current user plus helpers to refresh it (e.g. credits) and to log out. */
 export function useAuth() {
@@ -32,6 +33,7 @@ export function useAuth() {
     }
     await signOutOfFirebase();
     dispatch(clearUser());
+    dispatch(resetProjects());
     toast.success("Logged out");
     navigate("/", { replace: true });
   }, [dispatch, navigate]);

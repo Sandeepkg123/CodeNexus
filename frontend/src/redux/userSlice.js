@@ -1,6 +1,7 @@
 import { createSlice } from "@reduxjs/toolkit";
 
 // status: "idle" (not checked yet) | "loading" | "authenticated" | "anonymous"
+//   | "error" (the server could not be reached while restoring the session)
 const userSlice = createSlice({
   name: "user",
   initialState: { userData: null, status: "idle" },

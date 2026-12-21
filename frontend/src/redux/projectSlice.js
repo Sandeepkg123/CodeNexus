@@ -1,8 +1,10 @@
 import { createSlice } from "@reduxjs/toolkit";
 
+const initialState = { projects: [], starredProjects: [], currentProject: null };
+
 const projectSlice = createSlice({
   name: "project",
-  initialState: { projects: [], starredProjects: [], currentProject: null },
+  initialState,
   reducers: {
     setProjects(state, action) {
       state.projects = action.payload ?? [];
@@ -31,9 +33,13 @@ const projectSlice = createSlice({
       state.starredProjects = state.starredProjects.filter((p) => p._id !== id);
       if (state.currentProject?._id === id) state.currentProject = null;
     },
+    // On logout or an expired session, so the next account never sees this one's projects.
+    resetProjects() {
+      return initialState;
+    },
   },
 });
 
-export const { setProjects, setStarredProjects, setCurrentProject, upsertProject, removeProject } =
+export const { setProjects, setStarredProjects, setCurrentProject, upsertProject, removeProject, resetProjects } =
   projectSlice.actions;
 export default projectSlice.reducer;
