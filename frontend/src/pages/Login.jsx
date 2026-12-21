@@ -1,13 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useDispatch } from "react-redux";
 import { useLocation, useNavigate } from "react-router-dom";
-import { motion } from "motion/react";
+import { m } from "motion/react";
 import { Bot, Code2, Loader2, SquareTerminal } from "lucide-react";
 import toast from "react-hot-toast";
 
 import Logo from "../components/Logo.jsx";
 import { login } from "../features/login.js";
-import { firebaseConfigured, signInWithGoogle } from "../utils/firebase.js";
+import { firebaseConfigured, preloadFirebase, signInWithGoogle } from "../utils/firebase.js";
+import { onIdle } from "../utils/idle.js";
 import { errorMessage } from "../utils/axios.js";
 import { setUserData } from "../redux/userSlice.js";
 
@@ -34,6 +35,9 @@ export default function Login() {
   const location = useLocation();
   const [loading, setLoading] = useState(false);
 
+  // Have the Firebase SDK ready before the click, so the popup opens straight away.
+  useEffect(() => onIdle(preloadFirebase, 1000), []);
+
   async function handleLogin() {
     setLoading(true);
     try {
@@ -55,7 +59,7 @@ export default function Login() {
       <div className="pointer-events-none absolute -top-40 left-1/2 h-[480px] w-[480px] -translate-x-1/2 rounded-full bg-violet-600/20 blur-3xl" />
       <div className="pointer-events-none absolute -bottom-40 right-0 h-[360px] w-[360px] rounded-full bg-sky-500/10 blur-3xl" />
 
-      <motion.div
+      <m.div
         initial={{ opacity: 0, y: 16 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.4 }}
@@ -92,7 +96,7 @@ export default function Login() {
           </p>
         )}
         <p className="mt-6 text-center text-xs text-muted">New accounts get 100 free AI credits.</p>
-      </motion.div>
+      </m.div>
     </div>
   );
 }

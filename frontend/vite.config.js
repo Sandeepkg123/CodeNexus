@@ -9,7 +9,21 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
-    // Monaco and xterm are large; split them out so the dashboard loads fast.
+    // The IDE chunk (Monaco wrapper, xterm, socket.io) is large but loaded on demand.
     chunkSizeWarningLimit: 1500,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            // The libraries the first screen needs (React, the router, Redux, axios,
+            // toasts) change far less often than the app code, so they get their own
+            // chunk that stays cached across deploys. `$initial` limits the group to
+            // modules the entry loads anyway, so lazy-only libraries (Firebase,
+            // xterm, socket.io, date-fns) stay in the chunks that use them.
+            { name: "vendor", test: /[\\/]node_modules[\\/]/, tags: ["$initial"] },
+          ],
+        },
+      },
+    },
   },
 });

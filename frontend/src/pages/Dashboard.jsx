@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, m } from "motion/react";
 import { FolderPlus, Loader2, Menu, Plus, Search, Star, X } from "lucide-react";
 import toast from "react-hot-toast";
 
@@ -17,6 +17,8 @@ import {
   toggleStar,
 } from "../features/project.js";
 import { errorMessage } from "../utils/axios.js";
+import { canPrefetch, onIdle } from "../utils/idle.js";
+import { preloadProjectPage } from "../routes.js";
 import { removeProject, setProjects, setStarredProjects, upsertProject } from "../redux/projectSlice.js";
 
 function EmptyState({ starred, searching, onCreate }) {
@@ -55,6 +57,9 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [showNew, setShowNew] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  // Fetch the IDE's chunk while the dashboard sits idle, so opening a project is instant.
+  useEffect(() => (canPrefetch() ? onIdle(preloadProjectPage) : undefined), []);
 
   useEffect(() => {
     if (!userData?._id) return;
@@ -125,14 +130,14 @@ export default function Dashboard() {
       <AnimatePresence>
         {mobileSidebarOpen && (
           <div className="fixed inset-0 z-40 md:hidden">
-            <motion.div
+            <m.div
               className="absolute inset-0 bg-black/50 backdrop-blur-sm"
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setMobileSidebarOpen(false)}
             />
-            <motion.aside
+            <m.aside
               className="absolute inset-y-0 left-0 flex w-[72%] max-w-[80vw] flex-col border-r border-line bg-panel"
               initial={{ x: "-100%" }}
               animate={{ x: 0 }}
@@ -146,7 +151,7 @@ export default function Dashboard() {
                 </button>
               </div>
               <Sidebar activeTab={tab} onTabChange={changeTab} showLogo={false} />
-            </motion.aside>
+            </m.aside>
           </div>
         )}
       </AnimatePresence>

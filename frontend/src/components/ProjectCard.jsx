@@ -1,5 +1,5 @@
 import { useNavigate } from "react-router-dom";
-import { motion } from "motion/react";
+import { m } from "motion/react";
 import { formatDistanceToNow } from "date-fns";
 import { FolderOpen, Star, Trash2 } from "lucide-react";
 
@@ -8,8 +8,7 @@ export default function ProjectCard({ project, index = 0, onToggleStar, onDelete
   const updated = project.updatedAt ? formatDistanceToNow(new Date(project.updatedAt), { addSuffix: true }) : "";
 
   return (
-    <motion.div
-      layout
+    <m.div
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.25, delay: Math.min(index * 0.04, 0.3) }}
@@ -41,6 +40,6 @@ export default function ProjectCard({ project, index = 0, onToggleStar, onDelete
       <h3 className="mt-4 truncate font-medium">{project.name}</h3>
       <p className="mt-1 line-clamp-2 min-h-[2.5rem] text-sm text-muted">{project.description || "No description"}</p>
       <div className="mt-4 text-xs text-muted">Updated {updated}</div>
-    </motion.div>
+    </m.div>
   );
 }

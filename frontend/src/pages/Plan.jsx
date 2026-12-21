@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
-import { motion } from "motion/react";
+import { m } from "motion/react";
 import { ArrowLeft, Check, Coins, Crown, Loader2, ShieldCheck, Sparkles, Zap } from "lucide-react";
 import toast from "react-hot-toast";
 
@@ -214,7 +214,7 @@ export default function Plan() {
             const Icon = plan.icon;
             const isFree = plan.key === "free";
             return (
-              <motion.div
+              <m.div
                 key={plan.key}
                 initial={{ opacity: 0, y: 16 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -263,7 +263,7 @@ export default function Plan() {
                     Buy {plan.name}
                   </button>
                 )}
-              </motion.div>
+              </m.div>
             );
           })}
         </div>

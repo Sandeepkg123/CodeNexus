@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, m } from "motion/react";
 import { Loader2, X } from "lucide-react";
 
 const NAME_MAX = 80;
@@ -40,14 +40,14 @@ export default function NewProjectModal({ open, onClose, onCreate }) {
   return (
     <AnimatePresence>
       {open && (
-        <motion.div
+        <m.div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           onMouseDown={close}
         >
-          <motion.form
+          <m.form
             onSubmit={submit}
             onMouseDown={(e) => e.stopPropagation()}
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -100,8 +100,8 @@ export default function NewProjectModal({ open, onClose, onCreate }) {
                 Create project
               </button>
             </div>
-          </motion.form>
-        </motion.div>
+          </m.form>
+        </m.div>
       )}
     </AnimatePresence>
   );
