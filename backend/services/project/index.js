@@ -7,6 +7,7 @@ import { errorHandler, listenHost, notFound } from "../../shared/http.js";
 import { closeRedis } from "../../shared/redis.js";
 import { gracefulShutdown } from "../../shared/shutdown.js";
 import projectRoutes from "./routes/project.routes.js";
+import internalRoutes from "./routes/internal.routes.js";
 
 const PORT = Number(process.env.PORT) || 8002;
 
@@ -15,6 +16,7 @@ app.disable("x-powered-by");
 app.use(morgan(process.env.NODE_ENV === "production" ? "combined" : "dev"));
 app.use(express.json({ limit: "256kb" }));
 
+app.use("/internal", internalRoutes);
 app.use("/", projectRoutes);
 
 app.use(notFound);

@@ -74,7 +74,7 @@ export async function getProjectAccess(req, res, next) {
 export async function getProjects(req, res, next) {
   try {
     const owner = requireUserId(req);
-    const projects = await cachedList(projectsKey(owner), () =>
+    const projects = await cachedList(owner, projectsKey(owner), () =>
       Project.find({ owner }).sort({ updatedAt: -1 }).lean()
     );
     return res.json(projects);
@@ -87,7 +87,7 @@ export async function getProjects(req, res, next) {
 export async function getStarredProjects(req, res, next) {
   try {
     const owner = requireUserId(req);
-    const projects = await cachedList(starredKey(owner), () =>
+    const projects = await cachedList(owner, starredKey(owner), () =>
       Project.find({ owner, starred: true }).sort({ updatedAt: -1 }).lean()
     );
     return res.json(projects);
@@ -96,7 +96,8 @@ export async function getStarredProjects(req, res, next) {
   }
 }
 
-// GET /:id  (also records lastOpenedAt)
+// GET /:id  (also records lastOpenedAt, without touching updatedAt: opening a
+// project must not move it to the top of the dashboard)
 export async function getProject(req, res, next) {
   try {
     const owner = requireUserId(req);
@@ -106,11 +107,11 @@ export async function getProject(req, res, next) {
     const project = await Project.findOneAndUpdate(
       { _id: id, owner },
       { $set: { lastOpenedAt: new Date() } },
-      { returnDocument: "after" }
+      { returnDocument: "after", timestamps: false }
     ).lean();
     if (!project) throw notFound();
 
-    await invalidateLists(owner); // updatedAt changed, so the list order changed
+    await invalidateLists(owner); // the cached lists carry lastOpenedAt
     return res.json(project);
   } catch (err) {
     next(err);
@@ -118,16 +119,21 @@ export async function getProject(req, res, next) {
 }
 
 // PATCH /:id  (toggle starred)
+// One atomic update (an update pipeline flips the stored value), so two quick
+// clicks always give two flips; read-then-save could lose one. Starring
+// doesn't touch updatedAt.
 export async function toggleStar(req, res, next) {
   try {
     const owner = requireUserId(req);
     const { id } = req.params;
     if (!isValidId(id)) throw notFound();
 
-    const project = await Project.findOne({ _id: id, owner });
+    const project = await Project.findOneAndUpdate(
+      { _id: id, owner },
+      [{ $set: { starred: { $not: ["$starred"] } } }],
+      { returnDocument: "after", updatePipeline: true, timestamps: false }
+    ).lean();
     if (!project) throw notFound();
-    project.starred = !project.starred;
-    await project.save();
 
     await invalidateLists(owner);
     return res.json(project);
@@ -136,26 +142,61 @@ export async function toggleStar(req, res, next) {
   }
 }
 
+// POST /internal/projects/:id/touch  (x-internal-key, x-user-id)
+// Sets updatedAt to now: the project's files changed. Nothing else changes.
+export async function touchProject(req, res, next) {
+  try {
+    const owner = requireUserId(req);
+    const { id } = req.params;
+    if (!isValidId(id)) throw notFound();
+
+    const result = await Project.updateOne(
+      { _id: id, owner },
+      { $set: { updatedAt: new Date() } },
+      { timestamps: false }
+    );
+    if (!result.matchedCount) throw notFound();
+
+    await invalidateLists(owner); // the list order changed
+    return res.json({ message: "Project touched" });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** Ask the file service to soft-delete every file of the project. Throws 502 when it can't. */
+async function deleteProjectFiles({ owner, projectId }) {
+  try {
+    await axios.delete(`${FILE_SERVICE_URL}/project/${projectId}`, {
+      headers: { "x-user-id": owner },
+      timeout: 10_000,
+    });
+  } catch (err) {
+    console.error(`[project] failed to delete files of project ${projectId}: ${err.message}`);
+    throw new HttpError(502, "Could not delete the project's files. Please try again.", "UPSTREAM_ERROR");
+  }
+}
+
 // DELETE /:id  (also soft-deletes the project's files)
+// Files first: if the file service fails, the answer is 502 and the project
+// stays, so the user can retry. Deleting the project first (as before) left its
+// files live forever whenever that call failed. A second pass after the delete
+// catches a file created meanwhile (e.g. by a running AI request): once the
+// project is gone, no new root can be created in it.
 export async function deleteProject(req, res, next) {
   try {
     const owner = requireUserId(req);
     const { id } = req.params;
     if (!isValidId(id)) throw notFound();
 
+    if (!(await Project.exists({ _id: id, owner }))) throw notFound();
+    await deleteProjectFiles({ owner, projectId: id });
+
     const project = await Project.findOneAndDelete({ _id: id, owner });
-    if (!project) throw notFound();
+    if (!project) throw notFound(); // deleted by a concurrent request
     await invalidateLists(owner);
 
-    // Cascade to the file service, so no orphaned files are left behind.
-    try {
-      await axios.delete(`${FILE_SERVICE_URL}/project/${id}`, {
-        headers: { "x-user-id": owner },
-        timeout: 10_000,
-      });
-    } catch (err) {
-      console.error(`[project] failed to delete files of project ${id}: ${err.message}`);
-    }
+    await deleteProjectFiles({ owner, projectId: id }).catch(() => {}); // logged inside; best effort
 
     return res.json({ message: "Project deleted" });
   } catch (err) {

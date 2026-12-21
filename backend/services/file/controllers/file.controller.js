@@ -2,7 +2,7 @@ import File, { MAX_CONTENT_BYTES } from "../models/File.js";
 import { HttpError, isValidId, requireUserId } from "../../../shared/http.js";
 import { extensionOf, languageOf, nameError } from "../../../shared/names.js";
 import { buildTree, collectSubtreeIds } from "../lib/tree.js";
-import { getProjectAccess } from "../lib/projects.js";
+import { getProjectAccess, touchProject } from "../lib/projects.js";
 import { ensureRoot, findRoot, healRoot } from "../lib/roots.js";
 
 const live = { isDeleted: false };
@@ -102,6 +102,7 @@ export async function createFolder(req, res, next) {
         throw duplicateName(err);
       }
     );
+    touchProject({ owner, projectId });
     return res.status(201).json(folder);
   } catch (err) {
     next(err);
@@ -134,6 +135,7 @@ export async function createFile(req, res, next) {
     }).catch((err) => {
       throw duplicateName(err);
     });
+    touchProject({ owner, projectId });
     return res.status(201).json(file);
   } catch (err) {
     next(err);
@@ -184,6 +186,7 @@ export async function updateFile(req, res, next) {
       await node.save().catch((err) => {
         throw duplicateName(err);
       });
+      touchProject({ owner, projectId: node.projectId });
       return res.json(node);
     }
 
@@ -198,7 +201,10 @@ export async function updateFile(req, res, next) {
       .catch((err) => {
         throw duplicateName(err);
       });
-    if (updated) return res.json(updated);
+    if (updated) {
+      touchProject({ owner, projectId: updated.projectId });
+      return res.json(updated);
+    }
 
     const current = await File.findOne({ _id: id, owner, ...live }).lean();
     if (!current) throw fileNotFound();
@@ -222,7 +228,11 @@ export async function deleteFile(req, res, next) {
     }
 
     const ids = await collectSubtreeIds(File, { rootId: node._id, owner, projectId: node.projectId });
-    const result = await File.updateMany({ _id: { $in: ids }, owner }, { $set: { isDeleted: true } });
+    const result = await File.updateMany(
+      { _id: { $in: ids }, owner },
+      { $set: { isDeleted: true, deletedAt: new Date() } }
+    );
+    touchProject({ owner, projectId: node.projectId });
     return res.json({ message: "Deleted", count: result.modifiedCount });
   } catch (err) {
     next(err);
@@ -265,7 +275,10 @@ export async function deleteProjectFiles(req, res, next) {
     const { projectId } = req.params;
     if (!isValidId(projectId)) return res.json({ message: "Deleted", count: 0 });
 
-    const result = await File.updateMany({ projectId, owner, ...live }, { $set: { isDeleted: true } });
+    const result = await File.updateMany(
+      { projectId, owner, ...live },
+      { $set: { isDeleted: true, deletedAt: new Date() } }
+    );
     return res.json({ message: "Deleted", count: result.modifiedCount });
   } catch (err) {
     next(err);

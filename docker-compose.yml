@@ -145,6 +145,7 @@ services:
       MONGODB_URI: ${PROJECT_MONGODB_URI:-mongodb://mongo:27017/project?directConnection=true}
       REDIS_URL: redis://redis:6379
       FILE_SERVICE_URL: http://file:8003
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
 
   file:
     <<: *backend
@@ -155,6 +156,7 @@ services:
       PORT: "8003"
       MONGODB_URI: ${FILE_MONGODB_URI:-mongodb://mongo:27017/file?directConnection=true}
       PROJECT_SERVICE_URL: http://project:8002
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-}
 
   ai:
     <<: *backend

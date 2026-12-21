@@ -15,6 +15,9 @@ const fileSchema = new mongoose.Schema(
     content: { type: String, default: "" },
     size: { type: Number, default: 0 }, // bytes (UTF-8)
     isDeleted: { type: Boolean, default: false },
+    // When the node was soft-deleted. A TTL index (lib/purge.js) removes the
+    // document FILE_PURGE_DAYS later. Unset on live nodes.
+    deletedAt: { type: Date },
     // true only on the project's root folder. No default on purpose: other nodes
     // leave it unset, and the startup backfill finds old roots by its absence.
     isRoot: { type: Boolean },
@@ -37,5 +40,9 @@ fileSchema.index(
   { owner: 1, projectId: 1 },
   { unique: true, partialFilterExpression: { isRoot: true, isDeleted: false } }
 );
+
+// The TTL index on deletedAt is not declared here: its expireAfterSeconds comes
+// from FILE_PURGE_DAYS, and a changed value would make index creation fail at
+// startup. lib/purge.js creates it and updates it with collMod.
 
 export default mongoose.model("File", fileSchema);
