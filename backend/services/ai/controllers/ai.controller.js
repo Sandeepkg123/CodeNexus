@@ -36,6 +36,50 @@ function textOf(content) {
   return "";
 }
 
+/** tool_start args without bulky payloads: the browser only needs to know what is happening. */
+function toolArgsSummary(args = {}) {
+  const { content, edits, ...rest } = args;
+  return {
+    ...rest,
+    ...(typeof content === "string" ? { contentLength: content.length } : {}),
+    ...(Array.isArray(edits) ? { edits: edits.length } : {}),
+  };
+}
+
+// The first quoted "path" or "name" value in a tool call's (still partial) JSON arguments.
+const FILE_ARG = /"(?:path|name)"\s*:\s*"((?:[^"\\]|\\.){1,200})"/;
+
+/**
+ * Turns LangGraph "messages" chunks from the agent node into live SSE events:
+ * delta (text as the model writes it) and tool_pending (a tool call is being
+ * written, with the file name once it appears in the arguments).
+ */
+function createLiveStream(res) {
+  const calls = new Map(); // "<messageId>:<index>" -> { name, args, file }
+  return function onChunk([message, metadata]) {
+    if (metadata?.langgraph_node !== "agent" || message?._getType?.() !== "ai") return;
+    const text = textOf(message.content);
+    if (text) sendEvent(res, "delta", { id: message.id, content: text });
+
+    for (const chunk of message.tool_call_chunks ?? []) {
+      const key = `${message.id}:${chunk.index ?? 0}`;
+      let call = calls.get(key);
+      if (!call) {
+        call = { name: null, args: "", file: null };
+        calls.set(key, call);
+      }
+      const announce = !call.name && chunk.name;
+      if (chunk.name) call.name = chunk.name;
+      if (chunk.args) call.args += chunk.args;
+      const file = !call.file && call.args.match(FILE_ARG)?.[1];
+      if (file) call.file = file;
+      if ((announce || file) && call.name) {
+        sendEvent(res, "tool_pending", { id: key, tool: call.name, ...(call.file ? { file: call.file } : {}) });
+      }
+    }
+  };
+}
+
 function parseToolResult(content) {
   if (typeof content !== "string") return content;
   try {
@@ -116,11 +160,16 @@ export async function chat(req, res) {
     const graph = createAgentGraph({ projectId, userId });
     const stream = await graph.stream(
       { messages: buildHistory(history, message) },
-      { streamMode: "updates", recursionLimit: AI_RECURSION_LIMIT, signal: abort.signal }
+      { streamMode: ["updates", "messages"], recursionLimit: AI_RECURSION_LIMIT, signal: abort.signal }
     );
+    const onLiveChunk = createLiveStream(res);
 
-    for await (const chunk of stream) {
+    for await (const [mode, chunk] of stream) {
       if (disconnected) break;
+      if (mode === "messages") {
+        onLiveChunk(chunk);
+        continue;
+      }
 
       for (const msg of chunk.agent?.messages ?? []) {
         if (!AIMessage.isInstance(msg)) continue;
@@ -130,7 +179,7 @@ export async function chat(req, res) {
           sendEvent(res, "message", { content: text });
         }
         for (const call of msg.tool_calls ?? []) {
-          sendEvent(res, "tool_start", { tool: call.name, args: call.args ?? {} });
+          sendEvent(res, "tool_start", { id: call.id, tool: call.name, args: toolArgsSummary(call.args) });
         }
       }
 
@@ -175,12 +224,15 @@ export async function chat(req, res) {
     // Refund when the run failed before changing any file. Otherwise the request counts as used.
     const refunded = await refundUnused();
 
+    const busy = !stepLimit && err?.allBusy === true;
     sendEvent(res, "error", {
       success: false,
-      code: stepLimit ? "AI_STEP_LIMIT" : "AI_FAILED",
+      code: stepLimit ? "AI_STEP_LIMIT" : busy ? "AI_BUSY" : "AI_FAILED",
       message: stepLimit
         ? "The AI needed too many steps for this request. Try splitting it into smaller tasks."
-        : "The AI request failed. Please try again.",
+        : busy
+          ? "All AI models are busy right now. Please try again in a minute."
+          : "The AI request failed. Please try again.",
       refunded,
       credits,
     });
