@@ -137,6 +137,8 @@ services:
       GROQ_MODELS: ${GROQ_MODELS:-openai/gpt-oss-120b,qwen/qwen3.8-27b}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       LLM_TIMEOUT_MS: ${LLM_TIMEOUT_MS:-120000}
+      LLM_FIRST_CHUNK_MS: ${LLM_FIRST_CHUNK_MS:-30000}
+      LLM_IDLE_CHUNK_MS: ${LLM_IDLE_CHUNK_MS:-60000}
       FILE_SERVICE_URL: http://file:8003
       AUTH_SERVICE_URL: http://auth:8001
       PROJECT_SERVICE_URL: http://project:8002
