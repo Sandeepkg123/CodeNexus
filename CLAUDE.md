@@ -93,6 +93,7 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
 - **Env vars:**
   - Names come from api-design §10.
   - Every service has a committed `.env.example`. Real `.env` files are never committed.
+- **Frontend bundle:** pages are lazy through `src/routes.js` (React.lazy and prefetch share one loader). Firebase is imported on demand by `utils/firebase.js`; never import `firebase/*` elsewhere. Outside the IDE, animate with `m.*` (the app is wrapped in `LazyMotion`), not `motion.*`. Keep the main entry small: check `npx vite build` sizes when adding a library.
 - **Frontend API calls:** use the axios instance in `src/utils/axios.js` (`withCredentials: true`). SSE is the only exception.
 - **Dependencies:** shared ones (express, mongoose, ioredis, axios, dotenv…) live only in `backend/package.json`. Never add mongoose to a single service: a second copy breaks the models.
 - **Shutdown:** every service's `index.js` calls `gracefulShutdown()` (`shared/shutdown.js`): drain up to 8 s, exit by 9.5 s. Compose sets `init: true`. Put new timers and sockets in its hooks.
