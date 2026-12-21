@@ -63,6 +63,9 @@ export async function login(req, res, next) {
 
     const user = await upsertUser(decoded);
     const sessionUser = toSessionUser(user);
+    // Logging in again from this browser (or switching accounts) replaces its
+    // previous session instead of leaving it valid for the rest of its 7 days.
+    await destroySession(req.cookies?.[SESSION_COOKIE]);
     const sessionId = await createSession(sessionUser);
 
     res.cookie(SESSION_COOKIE, sessionId, cookieOptions());
@@ -72,7 +75,7 @@ export async function login(req, res, next) {
   }
 }
 
-// GET /logout  (idempotent)
+// POST /logout (and GET, kept until the frontend switches)  (idempotent)
 export async function logout(req, res, next) {
   try {
     await destroySession(req.cookies?.[SESSION_COOKIE]);
