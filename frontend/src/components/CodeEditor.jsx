@@ -1,6 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Editor, { DiffEditor } from "@monaco-editor/react";
-import { Code2, Loader2 } from "lucide-react";
+import { Code2, Loader2, RotateCcw } from "lucide-react";
+import { loadedMonaco, loadMonaco } from "../utils/monaco.js";
+
+// Start downloading the bundled Monaco as soon as the IDE code loads, alongside the project's API calls.
+loadMonaco().catch(() => {});
 
 const OPTIONS = {
   fontSize: 14,
@@ -17,6 +21,23 @@ const OPTIONS = {
 const DIFF_OPTIONS = { ...OPTIONS, originalEditable: false, renderSideBySide: true, useInlineViewWhenSpaceIsLimited: true };
 
 const spinner = <Loader2 className="h-5 w-5 animate-spin text-muted" />;
+
+/** "ready" once the bundled Monaco is configured; no <Editor> may mount before that, or it loads the CDN copy. */
+function useMonacoReady() {
+  const [state, setState] = useState(() => (loadedMonaco() ? "ready" : "loading"));
+  useEffect(() => {
+    if (state !== "loading") return;
+    let cancelled = false;
+    loadMonaco().then(
+      () => !cancelled && setState("ready"),
+      () => !cancelled && setState("failed")
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [state]);
+  return [state, () => setState("loading")];
+}
 
 /**
  * Theirs (the server's version, read-only, left) against mine (the tab, editable, right).
@@ -74,6 +95,7 @@ function ConflictDiff({ tab, onChange }) {
  * through onMonaco(monaco). compare shows the tab's conflict as a diff; the editor stays mounted underneath.
  */
 export default function CodeEditor({ tab, onChange, onSave, onMonaco, compare = false }) {
+  const [monacoState, retryMonaco] = useMonacoReady();
   const saveRef = useRef(onSave);
   const idRef = useRef(tab?.id);
   const monacoRef = useRef(onMonaco);
@@ -102,6 +124,23 @@ export default function CodeEditor({ tab, onChange, onSave, onMonaco, compare = 
       <div className="flex h-full flex-col items-center justify-center gap-3 bg-canvas text-center text-muted">
         <Code2 className="h-10 w-10 opacity-40" />
         <p className="px-6 text-sm">Open a file from the explorer, or ask the AI to create one.</p>
+      </div>
+    );
+  }
+
+  if (monacoState !== "ready") {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 bg-canvas text-center text-sm text-muted">
+        {monacoState === "failed" ? (
+          <>
+            <p className="px-6">The editor could not be loaded. Check your connection.</p>
+            <button onClick={retryMonaco} className="flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-slate-200 hover:bg-panel-2">
+              <RotateCcw className="h-3.5 w-3.5" /> Retry
+            </button>
+          </>
+        ) : (
+          spinner
+        )}
       </div>
     );
   }
