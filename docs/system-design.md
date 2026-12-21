@@ -169,7 +169,7 @@ The full route table is in [api-design.md §2](api-design.md#2-gateway-backendga
 
 ### 4.6 AI service (:8004)
 
-Detailed in §5. In short: `POST /chat` deducts credits, builds a LangGraph agent bound to six file tools, and streams progress as SSE.
+Detailed in §5. In short: `POST /chat` deducts credits, builds a LangGraph agent bound to seven file tools, and streams progress, including the model's text as it is written, as SSE.
 
 ### 4.7 Terminal service (:8005)
 

@@ -29,8 +29,8 @@ If code and the API or DB doc disagree, fix one of them in the same change. Don'
 | auth | 8001 | `backend/services/auth/` | Firebase `verifyIdToken`, sessions, **only writer of credits** |
 | project | 8002 | `backend/services/project/` | Project CRUD and star, Redis list cache |
 | file | 8003 | `backend/services/file/` | File and folder tree (adjacency list, soft delete) |
-| ai | 8004 | `backend/services/ai/` | LangGraph agent (one agent node plus ToolNode), 6 file tools, SSE. LLM: OmniRoute models, then Groq, falling back per step. |
-| terminal | 8005 | `backend/services/terminal/` | Socket.IO + node-pty. Syncs the project to `WORKSPACE_ROOT/<projectId>`. |
+| ai | 8004 | `backend/services/ai/` | LangGraph agent (one agent node plus ToolNode), 7 file tools, streamed SSE. LLM: OmniRoute models, then Groq, falling back per step. |
+| terminal | 8005 | `backend/services/terminal/` | Socket.IO + node-pty. Syncs the project to `WORKSPACE_ROOT/<userId>/<projectId>`. |
 | payment | 8006 | `backend/services/payment/` | Razorpay orders and verify |
 | redis | 6379 | docker compose | Sessions and caches |
 | MongoDB | — | Atlas | One DB per service: `auth`, `project`, `file`, `payment` |

@@ -182,7 +182,7 @@
 - [ ] Deps: `@langchain/core @langchain/langgraph @langchain/openai zod axios uuid`.
 - [ ] `utils/llm.js`: one `ChatOpenAI` per model in `OMNIROUTE_MODELS`, then `GROQ_MODELS` (`configuration: { baseURL }`, `maxRetries: 0`, `timeout: LLM_TIMEOUT_MS`, `useResponsesApi: false`, no temperature), wrapped in `FallbackChatModel` so a failing model hands the step to the next one ([system-design.md §5.1](system-design.md#51-graph)). This is the one file to change if the provider changes. **Change:** more than one model, so one failing model doesn't end the run.
 - [ ] `utils/fetchFileApi.js`: axios calls to FILE_SERVICE_URL with `x-user-id` (createFolder, createFile, updateFile, deleteFile, getTree, getFile).
-- [ ] `graph/tools.js`: the six tools from [api-design.md §6.2](api-design.md#62-agent-tools-the-contract-between-the-llm-and-the-ai-service).
+- [ ] `graph/tools.js`: the six tools from [api-design.md §6.2](api-design.md#62-agent-tools-the-contract-between-the-llm-and-the-ai-service) (seven since `edit_file` was added after Phase 10).
   - They take `{ projectId, userId }` through a closure.
   - They return JSON strings, and **return** errors instead of throwing.
   - `create_folder` with `parentId: null` resolves to the root.

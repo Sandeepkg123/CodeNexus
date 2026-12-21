@@ -352,14 +352,16 @@ Events
 | `event` | When | `data` |
 |---|---|---|
 | `start` | Right after the headers | `{ success: true, message: "AI started", requestId }` |
-| `tool_start` | The agent asked for a tool; one event per call | `{ tool: "create_file", args: { … } }` |
+| `delta` | The model is writing text (streamed) | `{ id, content }`: append `content` to the bubble for message `id`. A new `id` means a new model attempt (the fallback chain switched models), so start that bubble over. **Change:** text shows as it is written, not only once the whole step has finished. |
+| `tool_pending` | A tool call is being written (streamed) | `{ id, tool, file? }`: sent when the tool name is first known, and again once a `path` or `name` appears in the partial arguments ("Writing index.html…"). |
+| `tool_start` | The agent asked for a tool; one event per call | `{ id, tool: "create_file", args: { … } }`. **Change:** `args` is a summary: `content` becomes `contentLength`, and `edits` becomes a count. |
 | `folder_created` | `create_folder` succeeded | `{ success: true, operation: "folder_created", folder: { id, parentId, name, type } }` |
-| `file_created` | `create_file` succeeded | `{ success: true, operation: "file_created", file: { id, parentId, name, type, language, extension, size } }` |
-| `file_updated` | `update_file` succeeded | `{ success: true, operation: "file_updated", file: { id, parentId, name, type, language, extension, size } }` |
+| `file_created` | `create_file` succeeded | `{ success: true, operation: "file_created", file: { id, parentId, name, type, language, extension, size }, createdFolders: [folder…] }`. `createdFolders` lists folders made for a `path` (no separate `folder_created` events); the client reloads the tree. |
+| `file_updated` | `update_file` or `edit_file` succeeded | `{ success: true, operation: "file_updated", file: { id, parentId, name, type, language, extension, size } }`, plus `edits: n` from `edit_file` |
 | `file_deleted` | `delete_file` succeeded | `{ success: true, operation: "file_deleted", file: { id, name, type } }` |
-| `message` | The agent produced text | `{ content: "…" }`. May come more than once per turn; the client replaces the last assistant bubble. |
+| `message` | An agent step finished with text | `{ content: "…" }`: the step's full text, which replaces what the `delta` events built. May come more than once per turn. |
 | `done` | The graph finished | `{ success: true, message: "done", finalMessage, credits }`. **Change:** includes `credits`. |
-| `error` | A failure after the stream started | `{ success: false, code: "AI_STEP_LIMIT" \| "AI_FAILED", message, refunded, credits }`, then the stream ends. `refunded` is true only if the refund call succeeded. |
+| `error` | A failure after the stream started, or a run that ended with no answer and no file change | `{ success: false, code: "AI_STEP_LIMIT" \| "AI_FAILED" \| "AI_BUSY" \| "AI_EMPTY", message, refunded, credits }`, then the stream ends. `refunded` is true only if the refund call succeeded. |
 
 **Change:** write events and tool results carry a file **summary without `content`**. The model already knows what it wrote, and echoing whole files would bloat both the model's context and the stream. The client reloads the tree and re-fetches open tabs with `GET /api/file/:id`.
 
@@ -402,22 +404,28 @@ for (const evt of events) {
 | Tool | Input schema | File service call | Returns (a JSON string) |
 |---|---|---|---|
 | `get_tree` | `z.object({})` | `GET /tree/:projectId` | `{ success, tree: CompactNode[] }`. `CompactNode = { id, parentId, name, type, language, extension, children }`. |
-| `get_file` | `{ fileId: z.string() }` | `GET /:id` | `{ success, file: { id, name, content, language, type, extension, parentId } }`. Not found or a folder → `{ success: false, error, instruction }`. |
+| `get_file` | `{ fileId: z.string(), startLine?, endLine? }` (numbers, nullable; 1-based, inclusive) | `GET /:id` | Files up to 40 000 characters without a range: `{ success, file: { id, name, content, language, type, extension, parentId, size } }`. **Change:** bigger files, or a requested range, come back as one page of whole lines that fits in 40 000 characters: `file` adds `{ totalLines, startLine, endLine, truncated }`, plus a top-level `note` saying where to continue. A single line longer than the cap is cut. Not found or a folder → `{ success: false, error, instruction }`. |
 | `create_folder` | `{ name: z.string(), parentId: z.string().nullable() }` | `POST /create-folder` | `{ success, operation: "folder_created", folder }`. **Change:** a `null` parentId means the project root. |
-| `create_file` | `{ name, parentId: z.string().nullable(), content: z.string(), language: z.string().optional() }` | `POST /create-file` | `{ success, operation: "file_created", file }` |
-| `update_file` | `{ fileId, name: z.string().optional(), content }` (`name` only when renaming) | `POST /update/:id` | `{ success, operation: "file_updated", file }` |
+| `create_file` | `{ name?, path?, parentId: z.string().nullable(), content: z.string(), language? }` (`name`, `path` and `language` are nullable and optional) | `GET /tree/:projectId` and `POST /create-folder` for missing folders when `path` is given, then `POST /create-file` | `{ success, operation: "file_created", file }`. **Change:** `path` (e.g. `src/components/App.jsx`, relative to the root or to `parentId`) finds or creates each folder and names the file after the last part; the result adds `createdFolders: FolderSummary[]`. A path starting with the root folder's name means the root. `..`, `.`, empty parts, `\` and absolute paths → `{ success: false, code: "INVALID_PATH" }`. A `name` that differs from the path's last part → `INVALID_PATH` (nothing is created). |
+| `edit_file` | `{ fileId, edits: [{ find: z.string(), replace: z.string().nullable() }] }` (1–20 edits) | `GET /:id`, then `POST /update/:id` with `baseUpdatedAt` | `{ success, operation: "file_updated", file, edits: n }`. **Change (new tool):** edits apply in order to the whole file; each `find` must occur exactly once (0 → `find text not found: …`, more → `find text matches N places; include more surrounding lines`), and if any edit fails none is applied. A `409 FILE_CHANGED` → `{ success: false, code: "FILE_CHANGED", error: "The file changed while editing; read it again" }`. Edits that change nothing → success without `operation` and no save. |
+| `update_file` | `{ fileId, name: z.string().nullable().optional(), content }` (`name` only when renaming) | `POST /update/:id` | `{ success, operation: "file_updated", file }` |
 | `delete_file` | `{ fileId }` | `DELETE /:id` | `{ success, operation: "file_deleted", file: { id, name, type } }` |
 
-`folder` and `file` in write results are summaries `{ id, parentId, name, type, language?, extension?, size? }` without `content` (see §6.1). Only `get_file` returns content.
+`folder` and `file` in write results are summaries `{ id, parentId, name, type, language?, extension?, size? }` without `content` (see §6.1). Only `get_file` returns content. `edit_file` results become the same `file_updated` SSE event as `update_file`. `create_file` emits one `file_created` event even when it created folders: those are in `createdFolders`, and the client sees them when it reloads the tree.
+
+- **Groq** checks tool arguments against the JSON schema itself, so every field a model may send as `null` is `.nullable()`, and limits (edit count, path rules, line numbers) are checked in code, where a mistake comes back as a readable error.
+- Parallel `create_file` calls with a `path` (ToolNode runs one step's calls together) resolve folders one at a time per request, and a `409` from `create-folder` re-reads the tree and reuses the folder, so a shared folder is created once.
+- **Context (Change):** before each model call, `trimHistory` keeps at most `AI_MAX_MESSAGES` messages and `AI_MAX_CONTEXT_CHARS` characters (message text plus tool-call arguments as JSON), dropping whole steps from the oldest; an AIMessage with tool_calls is never separated from its ToolMessages. The latest user message and the newest step are always kept. In messages older than the last 4, tool-call argument strings over 1000 characters are sent as `"<N chars omitted>"` (the graph state keeps the full text).
 
 - Tools **return** `{ success: false, error }` instead of throwing, so the model can recover. A `409 DUPLICATE_NAME` comes back as an error the model can read.
 - The tool descriptions carry these rules:
   - Call `get_tree` once, when the structure is unknown.
   - Use the exact ids from `get_tree`.
   - Never pass a folder id to `get_file`.
-  - Read a file before `update_file`.
-  - Create parent folders before their files.
-  - Send complete file content.
+  - Read a file before `edit_file` or `update_file`.
+  - Prefer `edit_file` for small or local changes; `create_file` and `update_file` are for new files and full rewrites.
+  - Create parent folders before their files, or give `create_file` a `path`.
+  - Send complete file content to `create_file` and `update_file`.
   - Never use terminal commands to create, inspect or delete files.
   - Don't stop after one file.
   - Don't re-verify with `get_tree`.
@@ -583,8 +591,11 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `GROQ_API_KEY` | secret | secret |
 | | `GROQ_MODELS` | comma-separated, tried in order after OmniRoute; code default `openai/gpt-oss-120b` (`.env.example` and compose add `qwen/qwen3.8-27b`) | same |
 | | `GROQ_BASE_URL` | optional; default `https://api.groq.com/openai/v1` | same |
-| | `LLM_TIMEOUT_MS` | optional; default `120000`, per model call. A timeout skips the rest of that provider. | same |
+| | `LLM_TIMEOUT_MS` | optional; default `120000`: how long to wait for a model's response headers | same |
+| | `LLM_FIRST_CHUNK_MS` | optional; default `30000`: the first streamed chunk must arrive within this time | same |
+| | `LLM_IDLE_CHUNK_MS` | optional; default `60000`: the longest allowed pause between chunks. A timeout or stall skips the rest of that provider. | same |
 | | `AI_CREDIT_COST` · `AI_RECURSION_LIMIT` · `AI_MAX_MESSAGES` | `10` · `80` · `24` (messages kept in the model context during a run) | same |
+| | `AI_MAX_CONTEXT_CHARS` | `120000`: characters of message text plus tool-call arguments sent to the model per step; the oldest whole steps are dropped first (§6.2) | same |
 | | `INTERNAL_API_KEY` | same as auth | same |
 | terminal | `PORT` | `8005` | |
 | | `FRONTEND_URL` | `http://localhost:5173` | frontend CloudFront URL (Socket.IO CORS) |
@@ -622,9 +633,11 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | `INVALID_PLAN` | 400 | Unknown plan key |
 | `INVALID_SIGNATURE` | 400 | The Razorpay signature doesn't match |
 | `PAYMENT_ALREADY_VERIFIED` | 409 | The payment is already paid and credited |
-| `CREDITS_PENDING` | 502 | Paid, but adding the credits failed; safe to retry |
+| `CREDITS_PENDING` | 502 | Paid, but adding the credits failed. The reconcile job adds them within about a minute; verify is also safe to retry |
 | `AI_STEP_LIMIT` | SSE `error` | The agent hit `recursionLimit` |
 | `AI_FAILED` | SSE `error` | Any other failure during the run (the LLM or a service) |
+| `AI_BUSY` | SSE `error` | Every model that answered was rate-limited (429); try again in a minute |
+| `AI_EMPTY` | SSE `error` | The run ended without any text and without changing a file (for example, the model kept sending unreadable tool calls). Credits are refunded. |
 | `AI_NOT_CONFIGURED` | 503 | No usable LLM model chain (no provider with URL, key and models, or a bad `LLM_PROVIDER`; see §6.1); returned before any credits are deducted |
 | `PAYMENTS_NOT_CONFIGURED` | 503 | The payment service has no Razorpay keys |
 | `UPSTREAM_ERROR` | 502 | A dependent service or provider failed |
