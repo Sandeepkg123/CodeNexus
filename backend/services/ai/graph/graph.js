@@ -41,7 +41,9 @@ export function createAgentGraph({ projectId, userId, chatModel = getChatModel()
 
   async function agent(state, config) {
     const messages = [new SystemMessage(SYSTEM_PROMPT), ...trimHistory(state.messages)];
-    const options = { signal: config?.signal };
+    // Pass the node's whole config (callbacks included), so LangGraph's
+    // "messages" stream mode receives every chunk the model streams.
+    const options = config ?? {};
     let response = await model.invoke(messages, options);
     // An unreadable tool call used to end the run silently (shouldContinue saw
     // no tool_calls). Ask again with the parse error instead. The broken reply
