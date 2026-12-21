@@ -6,6 +6,7 @@ import toast from "react-hot-toast";
 import { getMe } from "../features/me.js";
 import { logout as logoutRequest } from "../features/logout.js";
 import { signOutOfFirebase } from "../utils/firebase.js";
+import { errorMessage } from "../utils/axios.js";
 import { clearUser, setUserData } from "../redux/userSlice.js";
 import { resetProjects } from "../redux/projectSlice.js";
 
@@ -25,17 +26,28 @@ export function useAuth() {
     }
   }, [dispatch]);
 
+  /**
+   * Ends the session on the server first. If that fails, the user stays signed
+   * in and sees why: the httpOnly cookie can't be removed from JavaScript, so
+   * clearing only this page would look logged out while the session still works
+   * (a reload would sign them straight back in). Resolves true when logged out.
+   */
   const logout = useCallback(async () => {
     try {
       await logoutRequest();
-    } catch {
-      // Clear the client state even if the server is unreachable.
+    } catch (err) {
+      // 401: the session had already ended, which is what we wanted.
+      if (err?.response?.status !== 401) {
+        toast.error(`Couldn't log out. ${errorMessage(err, "Please try again.")}`, { id: "logout" });
+        return false;
+      }
     }
     await signOutOfFirebase();
     dispatch(clearUser());
     dispatch(resetProjects());
-    toast.success("Logged out");
+    toast.success("Logged out", { id: "logout" });
     navigate("/", { replace: true });
+    return true;
   }, [dispatch, navigate]);
 
   return { userData, refreshUser, logout };

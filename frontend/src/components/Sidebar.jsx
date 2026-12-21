@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Coins, LayoutGrid, LogOut, Sparkles, Star } from "lucide-react";
+import { Coins, LayoutGrid, Loader2, LogOut, Sparkles, Star } from "lucide-react";
 import Logo from "./Logo.jsx";
 import { useAuth } from "../hooks/useAuth.js";
 
@@ -32,6 +32,13 @@ function Avatar({ user }) {
 export default function Sidebar({ activeTab, onTabChange, showLogo = true }) {
   const navigate = useNavigate();
   const { userData, logout } = useAuth();
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  async function handleLogout() {
+    setLoggingOut(true);
+    // On success this component unmounts (we leave the dashboard); on failure the button comes back.
+    if (!(await logout())) setLoggingOut(false);
+  }
 
   return (
     <div className="flex h-full flex-col gap-6 p-4">
@@ -79,8 +86,14 @@ export default function Sidebar({ activeTab, onTabChange, showLogo = true }) {
             <div className="truncate text-sm font-medium">{userData?.name}</div>
             <div className="truncate text-xs text-muted">{userData?.email}</div>
           </div>
-          <button onClick={logout} title="Log out" className="rounded-lg p-2 text-muted transition hover:bg-panel-2 hover:text-red-400">
-            <LogOut className="h-4 w-4" />
+          <button
+            onClick={handleLogout}
+            disabled={loggingOut}
+            title="Log out"
+            aria-label="Log out"
+            className="rounded-lg p-2 text-muted transition hover:bg-panel-2 hover:text-red-400 disabled:opacity-60"
+          >
+            {loggingOut ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <LogOut className="h-4 w-4" aria-hidden="true" />}
           </button>
         </div>
       </div>

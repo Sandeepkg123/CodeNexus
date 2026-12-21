@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useDispatch } from "react-redux";
 import { useLocation, useNavigate } from "react-router-dom";
 import { m } from "motion/react";
@@ -29,30 +29,107 @@ const FEATURES = [
   { icon: SquareTerminal, text: "A real terminal to install and run code" },
 ];
 
+// What to tell the person for each Firebase error. null: say nothing, because
+// they closed the popup themselves or a newer click replaced it.
+const SIGN_IN_ERRORS = {
+  "auth/popup-closed-by-user": null,
+  "auth/cancelled-popup-request": null,
+  "auth/user-cancelled": null,
+  "auth/popup-blocked": "Allow pop-ups for this site and try again.",
+  "auth/network-request-failed": "Couldn't reach Google. Check your connection and try again.",
+  "auth/timeout": "Google took too long to answer. Please try again.",
+  "auth/too-many-requests": "Too many sign-in attempts. Wait a few minutes and try again.",
+  "auth/user-disabled": "This Google account has been disabled for this app.",
+  "auth/web-storage-unsupported":
+    "Your browser is blocking the cookies Google sign-in needs. Allow them for this site, or try another browser.",
+  "auth/unauthorized-domain":
+    "Google sign-in isn't allowed on this web address yet. Add it under Authorized domains in the Firebase console.",
+  "auth/operation-not-allowed": "Google sign-in is turned off for this app. Enable it in the Firebase console.",
+  "auth/invalid-api-key": "Sign-in isn't set up correctly: the Firebase API key is invalid.",
+  "app/sdk-load-failed": "Couldn't load Google sign-in. Check your connection and try again.",
+};
+
+/** Plain words for a failed sign-in, or null when there is nothing to say. */
+function signInErrorMessage(err) {
+  const code = typeof err?.code === "string" ? err.code : "";
+  if (code in SIGN_IN_ERRORS) return SIGN_IN_ERRORS[code];
+  if (code.startsWith("auth/api-key-not-valid")) return SIGN_IN_ERRORS["auth/invalid-api-key"];
+  if (code.startsWith("auth/")) return "Google sign-in didn't work. Please try again."; // never "Firebase: Error (auth/…)"
+  if (err?.response?.status === 401) return "Google sign-in couldn't be verified. Please try again.";
+  return errorMessage(err, "Sign-in didn't work. Please try again.");
+}
+
+/**
+ * Calls `onReturn` shortly after this window gets focus back, which is what
+ * happens when the popup closes. Firebase only notices a closed popup after a
+ * few seconds (up to 12 on phones), so this is what resets the button.
+ * Returns a function that stops listening.
+ */
+function whenWindowRegainsFocus(onReturn, graceMs = 600) {
+  let timer = null;
+  const onFocus = () => {
+    if (document.visibilityState !== "visible") return;
+    clearTimeout(timer);
+    timer = setTimeout(onReturn, graceMs); // a successful sign-in usually resolves within this
+  };
+  window.addEventListener("focus", onFocus);
+  document.addEventListener("visibilitychange", onFocus);
+  return () => {
+    clearTimeout(timer);
+    window.removeEventListener("focus", onFocus);
+    document.removeEventListener("visibilitychange", onFocus);
+  };
+}
+
 export default function Login() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const location = useLocation();
-  const [loading, setLoading] = useState(false);
+  // "idle" | "popup" (the Google window is open) | "verifying" (our server is checking the token)
+  const [phase, setPhase] = useState("idle");
+  const attempt = useRef(0);
 
   // Have the Firebase SDK ready before the click, so the popup opens straight away.
   useEffect(() => onIdle(preloadFirebase, 1000), []);
 
   async function handleLogin() {
-    setLoading(true);
+    const id = ++attempt.current;
+    const isCurrent = () => attempt.current === id;
+    setPhase("popup");
+    // The popup closed (or the person came back to this window): make the button
+    // usable again. A sign-in that still completes afterwards carries on below.
+    const stopWatching = whenWindowRegainsFocus(() => {
+      if (isCurrent()) setPhase((p) => (p === "popup" ? "idle" : p));
+    });
+
+    let token;
     try {
-      const token = await signInWithGoogle();
+      token = await signInWithGoogle();
+    } catch (err) {
+      if (!isCurrent()) return; // a newer click replaced this popup
+      setPhase("idle");
+      const message = signInErrorMessage(err);
+      if (message) toast.error(message, { id: "sign-in" });
+      return;
+    } finally {
+      stopWatching();
+    }
+    if (!isCurrent()) return;
+
+    setPhase("verifying");
+    try {
       const user = await login(token);
       dispatch(setUserData(user));
       toast.success(`Welcome, ${user.name?.split(" ")[0] || "there"}!`);
       navigate(location.state?.from || "/dashboard", { replace: true });
     } catch (err) {
-      if (err?.code === "auth/popup-closed-by-user" || err?.code === "auth/cancelled-popup-request") return;
-      toast.error(errorMessage(err, "Sign-in failed"));
-    } finally {
-      setLoading(false);
+      if (!isCurrent()) return;
+      setPhase("idle");
+      toast.error(signInErrorMessage(err), { id: "sign-in" });
     }
   }
+
+  const busy = phase !== "idle";
 
   return (
     <div className="relative flex min-h-full items-center justify-center overflow-hidden px-4 py-10">
@@ -82,11 +159,12 @@ export default function Login() {
 
         <button
           onClick={handleLogin}
-          disabled={loading || !firebaseConfigured}
+          disabled={busy || !firebaseConfigured}
+          aria-busy={busy}
           className="mt-8 flex w-full items-center justify-center gap-3 rounded-xl bg-white px-4 py-3 font-medium text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <GoogleIcon />}
-          {loading ? "Signing in…" : "Continue with Google"}
+          {busy ? <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" /> : <GoogleIcon />}
+          {phase === "popup" ? "Waiting for Google…" : phase === "verifying" ? "Signing in…" : "Continue with Google"}
         </button>
 
         {!firebaseConfigured && (

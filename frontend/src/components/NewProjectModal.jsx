@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AnimatePresence, m } from "motion/react";
 import { Loader2, X } from "lucide-react";
+import { errorMessage } from "../utils/axios.js";
 
 const NAME_MAX = 80;
 const DESCRIPTION_MAX = 300;
@@ -31,7 +32,7 @@ export default function NewProjectModal({ open, onClose, onCreate }) {
       setName("");
       setDescription("");
     } catch (err) {
-      setError(err?.response?.data?.message || "Could not create the project");
+      setError(errorMessage(err, "Could not create the project"));
     } finally {
       setSaving(false);
     }
