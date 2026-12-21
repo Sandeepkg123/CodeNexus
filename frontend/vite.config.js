@@ -10,7 +10,11 @@ export default defineConfig({
   },
   build: {
     // Monaco and xterm are large, but only the IDE loads them (lazy chunks).
-    chunkSizeWarningLimit: 1500,
+    // Monaco's core (editor.api, about 2.8 MB raw / 0.7 MB gzip) is a single
+    // module graph that can't usefully be split, so the limit sits just above
+    // it. The first screen is guarded separately: keep the entry and vendor
+    // chunks small (see CLAUDE.md, "Frontend bundle").
+    chunkSizeWarningLimit: 3000,
     rolldownOptions: {
       output: {
         codeSplitting: {
