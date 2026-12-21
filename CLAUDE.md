@@ -84,7 +84,8 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
   - The server writes `event: <type>\ndata: <json>\n\n`, plus a `: ping` heartbeat every 15 s.
   - The event names are fixed: `start`, `tool_start`, `folder_created`, `file_created`, `file_updated`, `file_deleted`, `message`, `done`, `error`.
 - **Socket.IO (terminal):**
-  - `terminal:init {projectId, cols, rows}`, `terminal:ready`, `terminal:data`, `terminal:write`, `terminal:resize`, `terminal:sync` / `terminal:synced` (re-sync after file changes), `terminal:exit {exitCode, reason: "exited" | "idle"}` (the shell is gone).
+  - `terminal:init {projectId, cols, rows, resumeToken?, received?}`, `terminal:ready {resumeToken, resumed, offset}`, `terminal:data`, `terminal:write`, `terminal:resize`, `terminal:sync {fileIds?}` / `terminal:synced` (re-sync after file changes; no ids = the whole project), `terminal:files-changed {fileIds}` (shell edits saved back), `terminal:exit {exitCode, reason: "exited" | "idle" | "moved"}` (the shell is gone, or another window took it over).
+  - A dropped connection keeps the shell for `TERMINAL_REATTACH_MS` (60 s); the resume token is bound to the user and project. Only tracked text files flow back from the shell, with `baseUpdatedAt`; the editor wins when both changed.
   - The client always connects **through the gateway** with `transports: ["websocket"]`.
 - **AI tools:**
   - They are closures over `{ projectId, userId }` and return JSON strings.
