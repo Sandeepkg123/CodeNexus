@@ -521,7 +521,7 @@ Request: the Razorpay Checkout handler's `response`, passed on unchanged:
    - On failure: return `502 { message: "Payment received. Credits will be added shortly.", code: "CREDITS_PENDING" }`. The payment stays `paid` with `creditsAppliedAt: null`.
    - **Change:** the payment service's reconcile job retries the grant within about a minute ([database-design §2.5](database-design.md#25-payment-payment-db--payments)). The Plan page says so and polls `/api/me` every 10 s for up to 2 minutes. Calling verify again is also safe.
 
-On the frontend: load `https://checkout.razorpay.com/v1/checkout.js` from `index.html`, then:
+On the frontend: the Plan page loads `https://checkout.razorpay.com/v1/checkout.js` on demand (`utils/loadRazorpay.js`; **Change:** not in `index.html`, where every page would download it). It waits for the script **before** creating the order, then:
 ```js
 new window.Razorpay({
   key: data.keyId,

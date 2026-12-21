@@ -1,14 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
 import { motion } from "motion/react";
-import { ArrowLeft, Check, Coins, Crown, Loader2, Sparkles, Zap } from "lucide-react";
+import { ArrowLeft, Check, Coins, Crown, Loader2, ShieldCheck, Sparkles, Zap } from "lucide-react";
 import toast from "react-hot-toast";
 
 import { createPayment, verifyPayment } from "../features/payment.js";
 import { errorMessage } from "../utils/axios.js";
 import { setCredits } from "../redux/userSlice.js";
 import { useAuth } from "../hooks/useAuth.js";
+import { loadRazorpay } from "../utils/loadRazorpay.js";
 
 // Display copy only: the server decides price and credits from the plan name.
 const PLANS = [
@@ -45,13 +46,9 @@ const PLANS = [
  * settle: Checkout keeps the modal open so the customer can retry (retry is
  * enabled by default), and a later success still has to reach verify.
  */
-function openCheckout(options, onAttemptFailed) {
+function openCheckout(Razorpay, options, onAttemptFailed) {
   return new Promise((resolve, reject) => {
-    if (!window.Razorpay) {
-      reject(new Error("Razorpay checkout didn't load. Check your connection and try again."));
-      return;
-    }
-    const checkout = new window.Razorpay({
+    const checkout = new Razorpay({
       ...options,
       handler: resolve,
       modal: { ondismiss: () => reject(Object.assign(new Error("Payment cancelled"), { cancelled: true })) },
@@ -88,7 +85,7 @@ const POLL_FOR_MS = 4 * 60_000; // the reconcile job picks up an unverified orde
 
 /**
  * After CREDITS_PENDING or a lost verify response, the payment service's
- * reconcile job adds the credits within about a minute. Poll /api/me (checking
+ * reconcile job adds the credits within a few minutes. Poll /api/me (checking
  * once right away) until the balance is above the one from before checkout.
  * Resolves true when the credits arrived, false after POLL_FOR_MS.
  */
@@ -108,6 +105,15 @@ export default function Plan() {
   const userData = useSelector((state) => state.user.userData);
   const { refreshUser } = useAuth();
   const [buying, setBuying] = useState(null);
+  const [verifying, setVerifying] = useState(false);
+
+  // Start loading Checkout as soon as the page opens, so it's ready by the click.
+  useEffect(() => {
+    loadRazorpay().catch(() => {}); // the click shows the error if it still fails
+  }, []);
+
+  // Opened directly (a bookmark or a new tab), there is no page to go back to.
+  const goBack = () => (window.history.state?.idx > 0 ? navigate(-1) : navigate("/dashboard"));
 
   async function handlePayment(plan) {
     setBuying(plan.key);
@@ -115,8 +121,10 @@ export default function Plan() {
     // could already include the new credits, and no increase would ever show.
     const creditsBefore = userData?.credits ?? 0;
     try {
+      // Load Checkout before creating the order, so a blocked script doesn't leave an unused order behind.
+      const Razorpay = await loadRazorpay();
       const { order, plan: serverPlan, keyId } = await createPayment(plan.key);
-      const response = await openCheckout({
+      const response = await openCheckout(Razorpay, {
         key: keyId,
         order_id: order.id,
         amount: order.amount,
@@ -127,6 +135,7 @@ export default function Plan() {
         theme: { color: "#8b5cf6" },
       }, (reason) => toast.error(`${reason}. You can try again in the checkout window.`));
       let result;
+      setVerifying(true);
       try {
         result = await verifyWithRetry(response);
       } catch (err) {
@@ -156,17 +165,34 @@ export default function Plan() {
       await refreshUser();
       toast.success(`Payment successful. ${serverPlan.credits} credits added!`);
     } catch (err) {
-      if (!err.cancelled) toast.error(errorMessage(err, "Payment failed"));
+      if (err.cancelled) toast("Payment cancelled. You weren't charged.");
+      else toast.error(errorMessage(err, "Payment failed"));
     } finally {
+      setVerifying(false);
       setBuying(null);
     }
   }
 
   return (
     <div className="min-h-full overflow-y-auto">
+      {verifying && (
+        <div
+          role="alertdialog"
+          aria-live="assertive"
+          aria-label="Verifying payment"
+          className="fixed inset-0 z-50 grid place-items-center bg-canvas/80 backdrop-blur-sm"
+        >
+          <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-line bg-panel px-6 py-5 text-center shadow-2xl">
+            <ShieldCheck className="h-8 w-8 text-emerald-400" />
+            <p className="font-medium">Verifying your payment…</p>
+            <p className="text-sm text-muted">Please don't close or refresh this tab. This takes a few seconds.</p>
+            <Loader2 className="h-5 w-5 animate-spin text-accent" />
+          </div>
+        </div>
+      )}
       <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:py-10">
         <div className="flex items-center justify-between gap-3">
-          <button onClick={() => navigate(-1)} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-muted hover:bg-panel hover:text-white">
+          <button onClick={goBack} className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-muted hover:bg-panel hover:text-white">
             <ArrowLeft className="h-4 w-4" /> Back
           </button>
           <div className="flex items-center gap-2 rounded-lg border border-line bg-panel px-3 py-1.5 text-sm">

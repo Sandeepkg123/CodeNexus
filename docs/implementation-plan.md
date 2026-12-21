@@ -311,7 +311,7 @@
   - 409 on repeat, 502 `CREDITS_PENDING` if adding the credits fails
 
 **Frontend**
-- [ ] `index.html`: `<script src="https://checkout.razorpay.com/v1/checkout.js"></script>`.
+- [ ] `index.html`: `<script src="https://checkout.razorpay.com/v1/checkout.js"></script>`. (Later moved to an on-demand load from the Plan page: `utils/loadRazorpay.js`.)
 - [ ] `features/payment.js` (`createPayment`, `verifyPayment`).
 - [ ] `pages/Plan.jsx`:
   - three cards (Zap, Sparkles, Crown) with staggered `motion` animations, a "Most popular" badge on Pro, and a Back button using `navigate(-1)`
