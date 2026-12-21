@@ -9,7 +9,7 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
-    // The IDE chunk (Monaco wrapper, xterm, socket.io) is large but loaded on demand.
+    // Monaco and xterm are large, but only the IDE loads them (lazy chunks).
     chunkSizeWarningLimit: 1500,
     rolldownOptions: {
       output: {

@@ -109,8 +109,6 @@ export default function Dashboard() {
     };
   }, []);
 
-  // Fetch the IDE's chunk while the dashboard sits idle, so opening a project is instant.
-  useEffect(() => (canPrefetch() ? onIdle(preloadProjectPage) : undefined), []);
 
   // One request: GET /api/project returns every project with its `starred` flag,
   // so the Starred tab is filtered here instead of calling /api/project/starred.
@@ -136,6 +134,12 @@ export default function Dashboard() {
   useEffect(() => {
     if (userData?._id) loadProjects();
   }, [loadProjects, userData?._id]);
+
+  // Once the list has loaded (so it doesn't compete with that request), fetch the
+  // IDE's chunk while the dashboard sits idle, so opening a project is instant.
+  // Note: importing the IDE also starts its editor download (CodeEditor.jsx loads Monaco on import).
+  const listSettled = projectsLoaded || Boolean(loadError);
+  useEffect(() => (listSettled && canPrefetch() ? onIdle(preloadProjectPage) : undefined), [listSettled]);
 
   const visible = useMemo(() => {
     const list = tab === "starred" ? projects.filter((p) => p.starred) : projects;

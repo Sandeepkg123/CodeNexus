@@ -49,7 +49,9 @@ export function useDialog(ref, open, onClose) {
       }
       const first = items[0];
       const last = items[items.length - 1];
-      const inside = box.contains(document.activeElement);
+      // The container itself (focusable via tabIndex -1, e.g. after a click on its padding) counts
+      // as outside, or Shift+Tab from it would leave the dialog.
+      const inside = box.contains(document.activeElement) && document.activeElement !== box;
       if (e.shiftKey && (!inside || document.activeElement === first)) {
         e.preventDefault();
         last.focus();
