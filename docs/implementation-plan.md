@@ -233,7 +233,7 @@
 - [ ] `io.use()` reads `socket.handshake.headers["x-user-id"]`; if it is missing, reject. **Never** read `userId` from payloads (**Change**).
 - [ ] Helpers:
   - `safeName`, which follows the file service's name rules
-  - `workspace(projectId)`
+  - `workspace(projectId)` (now `workspaceDir(userId, projectId)`: one workspace per user and project)
   - `normalizeCols` (20–500, default 80) and `normalizeRows` (5–200, default 30)
   - `getTree`, which returns the raw array (`Array.isArray(data) ? data : []`)
   - `writeNodes`, which uses `node.name` and resolves each path, checking that it stays inside the workspace

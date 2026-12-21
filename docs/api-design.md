@@ -211,10 +211,11 @@ All routes use `x-user-id` as `owner`. `Project` is defined in [database-design.
 
 | Method | Public path | Body | Success | Notes |
 |---|---|---|---|---|
-| POST | `/api/project` | `{ name, description? }` | `201 Project` | Clears both list caches. The frontend then calls `create-root-folder`. |
+| POST | `/api/project` | `{ name, description? }` | `201 Project` | Clears both list caches. **Change:** then calls the file service `POST /create-root-folder { projectId, name }` with `x-user-id` (the frontend doesn't make that call). Best effort: a failure is logged and the project is still returned; the file service creates a missing root on the first create (§5). |
 | GET | `/api/project` | — | `200 Project[]` (newest `updatedAt` first) | Cached as `projects:<userId>`. No projects → `[]` (never `null`). |
 | GET | `/api/project/starred` | — | `200 Project[]` | Cached as `starredProjects:<userId>`. Must be declared before `/:id`. |
 | GET | `/api/project/:id` | — | `200 Project` | Sets `lastOpenedAt = now`. **Change:** also clears the list caches, because `updatedAt` changes. |
+| GET | `/api/project/:id/access` | — | `200 { _id, name }` | **Change:** a read-only ownership check for the file, terminal and AI services. It writes nothing (no `lastOpenedAt`, no cache clear). Not owned, unknown or invalid id → `404`. |
 | PATCH | `/api/project/:id` | — | `200 Project` | Toggles `starred`. **Change:** clears **both** caches (clearing one would leave the other stale). |
 | DELETE | `/api/project/:id` | — | `200 { message: "Project deleted" }` | Clears both caches. **Change (P1):** then calls the file service `DELETE /project/:projectId` with `x-user-id`. |
 | GET | `/api/project/health` | — | `200 { success: true, service: "project" }` | |
@@ -244,10 +245,10 @@ All queries are scoped by `owner = x-user-id` and `isDeleted: false`. `File` and
 
 | Method | Public path | Body | Success |
 |---|---|---|---|
-| POST | `/api/file/create-root-folder` | `{ projectId, name }` | `200 File` if a root already exists, otherwise `201 File` |
+| POST | `/api/file/create-root-folder` | `{ projectId, name }` | `200 File` if a root already exists, otherwise `201 File`. `404` if the caller doesn't own the project. |
 | POST | `/api/file/create-folder` | `{ projectId, parentId, name }` | `201 File` (`type: "folder"`) |
 | POST | `/api/file/create-file` | `{ projectId, parentId, name, content?, language? }` | `201 File` |
-| POST | `/api/file/update/:id` | `{ name?, content? }` | `200 File` |
+| POST | `/api/file/update/:id` | `{ name?, content?, baseUpdatedAt? }` | `200 File`. `409 FILE_CHANGED` when `baseUpdatedAt` is stale (see Rules). |
 | DELETE | `/api/file/:id` | — | `200 { message: "Deleted", count }`. Soft delete. **Change:** includes all descendants. |
 | GET | `/api/file/:id` | — | `200 File` |
 | GET | `/api/file/tree/:projectId` | — | `200 TreeNode[]`, normally `[rootFolder]` with nested `children` |
@@ -257,10 +258,13 @@ All queries are scoped by `owner = x-user-id` and `isDeleted: false`. `File` and
 Rules
 - **Route order:** declare `/health`, `/tree/:projectId` and `/project/:projectId` before `/:id`.
 - **Root folder:**
-  - It has `parentId: null`, and its name is the project name.
-  - Each project has exactly one; `create-root-folder` returns the existing one instead of making a duplicate.
+  - It has `parentId: null`, `isRoot: true`, and its name is the project name.
+  - **Change:** the project service creates it right after creating the project (§4).
+  - Each project has exactly one; `create-root-folder` returns the existing one instead of making a duplicate. A unique partial index on `isRoot` ([database-design.md §2.4](database-design.md#24-file-file-db--files)) makes concurrent calls safe: they all return the same root.
+  - **Change:** `create-root-folder` checks ownership with the project service's `GET /:id/access` (env `PROJECT_SERVICE_URL`). Not the owner → `404 { message: "Project not found" }`. If the project service fails → `502 UPSTREAM_ERROR` (it fails closed). Before, any user could create a root inside another user's project.
   - It can't be deleted: `DELETE /api/file/:id` on the root returns `400`. Deleting the project removes it (`DELETE /project/:projectId`).
   - A `parentId` of `null` in `create-folder` or `create-file` means the root.
+  - **Change (self-heal):** if that project has no root yet (the project service's call failed, or the project is older), the file service creates it, named after the project, after the same ownership check (`404` if not the owner), and uses it. Before, this returned `400 INVALID_PARENT`.
 - **parentId:** must be a non-deleted **folder** in the same project, owned by the same user. Otherwise `400 { code: "INVALID_PARENT" }`.
 - **Names:**
   - Trimmed and 1–255 characters.
@@ -279,7 +283,15 @@ Rules
   - Within each folder: folders first, then names in case-insensitive ascending order.
   - Map keys use `String(id)`. A `toString` without parentheses would break the lookup.
   - An invalid or unknown `projectId` returns `200 []`, so a list is never `null`.
+  - Only nodes with `parentId: null` are roots. **Change:** an orphan (its parent is deleted or missing) is left out; before, it showed up as an extra root.
 - **Rename:** the extension and language are recomputed when `name` changes.
+- **Stale-save protection (Change):**
+  - `baseUpdatedAt` (optional, ISO string) is the `updatedAt` of the file as the editor loaded it. The editor sends it with every save and rename.
+  - If it doesn't equal the file's current `updatedAt`, nothing is written and the answer is `409 { message: "This file changed since you opened it", code: "FILE_CHANGED", current: File }`. `current` has the same shape as `GET /api/file/:id`.
+  - The check is atomic: `findOneAndUpdate({ _id, owner, isDeleted: false, updatedAt: baseUpdatedAt }, …)`. If that matches nothing, the file is loaded again to answer `404` or `409`.
+  - A value that isn't a valid date → `400`. A body that changes nothing (same name and content) writes nothing, so `updatedAt` stays the same.
+  - Without `baseUpdatedAt` the update is last-write-wins, as before. Of the AI's tools, `edit_file` sends it; `create_file` and `update_file` (full rewrites) don't.
+  - Every success returns the file, including its new `updatedAt`, which is the base for the next save.
 
 ---
 
@@ -431,19 +443,20 @@ for (const evt of events) {
 
 | Direction | Event | Payload | Behaviour |
 |---|---|---|---|
-| client → server | `terminal:init` | `{ projectId, cols?: 80, rows?: 30 }` | Kill any existing pty for this socket. Fetch the tree from the file service with `x-user-id`; an empty tree means "not found". Sync it to `<WORKSPACE_ROOT>/<projectId>`: write every file whose content differs from the disk (unchanged files are not touched, so a running dev server doesn't restart), and delete files that were removed since the last sync (tracked in `<WORKSPACE_ROOT>/.manifests/<projectId>.json`), keeping `node_modules`. Spawn the shell. Reply `terminal:ready`. |
+| client → server | `terminal:init` | `{ projectId, cols?: 80, rows?: 30 }` | **One init at a time per socket (Change):** while one is starting, a repeat for the same project is ignored, and one for another project runs after it, so two shells can never start for one socket. Kill any existing pty for this socket. **Change:** check ownership with the project service's `GET /:id/access` (`x-user-id`); `404` → red "Project not found". Fetch the tree from the file service with `x-user-id` (an empty tree is an owned project with no files: the workspace is empty). Sync it to `<WORKSPACE_ROOT>/<userId>/<projectId>` (**Change:** per user, so two users never share a folder): write every file whose content differs from the disk (unchanged files are not touched, so a running dev server doesn't restart), and delete files that were removed since the last sync (tracked in `<WORKSPACE_ROOT>/.manifests/<userId>/<projectId>.json`), keeping `node_modules`. Re-check the per-user limit, then spawn the shell. Reply `terminal:ready`. |
 | server → client | `terminal:ready` | `{ cols, rows }` | The client calls `fit()`, emits `terminal:resize`, and focuses the terminal unless the user is typing somewhere else (the chat box or the editor). Only now does the status dot turn green. |
 | server → client | `terminal:data` | `string` (raw pty output, may contain ANSI codes) | `terminal.write(data)` |
 | client → server | `terminal:write` | `string` (keystrokes) | `pty.write(String(data))` |
-| client → server | `terminal:sync` | none | Re-run the same sync for this socket's session, using the `projectId` and user stored at init (never values from the client). One sync at a time per socket; requests during a sync fold into one more pass. Reply `terminal:synced`. The IDE sends it 400 ms after any file change (AI run, save, create, rename, delete), so a running shell sees the new files. The editor is the source of truth: if the shell changed a file that also exists in the editor (e.g. `npm install <pkg>` edits `package.json`), the next sync puts the editor's version back. Files only the shell has (`package-lock.json`, `node_modules`) are kept. **Change:** syncing only when the terminal starts would miss every later change. |
+| client → server | `terminal:sync` | none | Re-run the same sync for this socket's session, using the `projectId` and user stored at init (never values from the client). One sync at a time per socket; requests during a sync fold into one more pass. Syncs of one workspace are also queued across sockets (two tabs on one project), so two never write the same folder at once. Reply `terminal:synced`. The IDE sends it 400 ms after any file change (AI run, save, create, rename, delete), so a running shell sees the new files. The editor is the source of truth: if the shell changed a file that also exists in the editor (e.g. `npm install <pkg>` edits `package.json`), the next sync puts the editor's version back. Files only the shell has (`package-lock.json`, `node_modules`) are kept. **Change:** syncing only when the terminal starts would miss every later change. |
 | server → client | `terminal:synced` | `{ success }` | Nothing to show; the files on disk are up to date. |
+| server → client | `terminal:exit` | `{ exitCode, reason }` | **Change:** the shell is gone. `reason: "exited"` when it exited by itself (e.g. the user typed `exit`; `exitCode` is the shell's code), `"idle"` when the idle timeout closed it (`exitCode: null`). Sent together with the yellow text line. Not sent when the server replaces the shell on a re-init or when the socket disconnects. The client shows that the session ended and offers a restart. |
 | client → server | `terminal:resize` | `{ cols, rows }` | Ignored unless finite; `cols` clamped to 20–500 (default 80), `rows` to 5–200 (default 30); then `pty.resize` |
 | built-in | `disconnect` | — | Kill the pty and delete the session |
 
 - Errors are written into the terminal as red text: `\r\n\x1b[31m<message>\x1b[0m\r\n`.
-- When the shell exits, the server writes in yellow: `\r\n\x1b[33mShell exited with code <n>\x1b[0m\r\n`.
+- When the shell exits by itself, the server writes in yellow: `\r\n\x1b[33mShell exited with code <n>\x1b[0m\r\n`, then emits `terminal:exit`.
 - The client emits `terminal:init` inside its `connect` handler, so a reconnect starts a fresh session.
-- **Limits (Change, P1):** one pty per socket, at most 2 per user, and a 30-minute idle timeout.
+- **Limits (Change, P1):** one pty per socket, at most 2 per user (inits still starting count too, and the limit is checked again just before the spawn), and a 30-minute idle timeout. Both typing and shell output count as activity, so a running `npm run dev` that keeps printing isn't closed.
 
 ---
 
@@ -558,8 +571,9 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `COOKIE_SAMESITE` | unset: `strict` in development, `lax` in production | unset. Set `none` only if the frontend and API are on different sites; that forces `secure`. |
 | | `FIREBASE_AUTH_EMULATOR_HOST` · `FIREBASE_PROJECT_ID` | optional, for the Firebase Auth emulator | never; refused when `NODE_ENV=production` |
 | project | `PORT`, `MONGODB_URI` (`…/project`), `REDIS_URL` | `8002` | |
-| | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` (P1, for the delete cascade) |
+| | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` (P1: the root folder on create, and the delete cascade) |
 | file | `PORT`, `MONGODB_URI` (`…/file`) | `8003` | |
+| | `PROJECT_SERVICE_URL` | `http://localhost:8002` (code default) | `http://project:8002` (ownership check for `create-root-folder` and the missing-root self-heal) |
 | ai | `PORT` | `8004` | |
 | | `FILE_SERVICE_URL` · `AUTH_SERVICE_URL` · `PROJECT_SERVICE_URL` | `http://localhost:8003` · `:8001` · `:8002` | `http://file:8003` · `http://auth:8001` · `http://project:8002` |
 | | `LLM_PROVIDER` | ordered, comma-separated provider list; default `omniroute,groq`. `mock` (alone) is a scripted model with no API key (development only). | `omniroute,groq` |
@@ -575,7 +589,8 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | terminal | `PORT` | `8005` | |
 | | `FRONTEND_URL` | `http://localhost:5173` | frontend CloudFront URL (Socket.IO CORS) |
 | | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` |
-| | `WORKSPACE_ROOT` | `<os.tmpdir()>/codenexus` (default) | `/tmp/codenexus` |
+| | `PROJECT_SERVICE_URL` | `http://localhost:8002` (code default) | `http://project:8002` (ownership check at `terminal:init`) |
+| | `WORKSPACE_ROOT` | `<os.tmpdir()>/codenexus` (default); workspaces are `<WORKSPACE_ROOT>/<userId>/<projectId>` | `/tmp/codenexus` |
 | | `MAX_TERMINALS_PER_USER` · `TERMINAL_IDLE_MINUTES` · `TERMINAL_SHELL` | `2` · `30` · `bash` (falls back to `sh`; `powershell.exe` on Windows) | same |
 | all services | `HOST` | unset: `127.0.0.1` in development, `0.0.0.0` in production | `0.0.0.0` (the compose `full` profile sets it) |
 | payment | `PORT`, `MONGODB_URI` (`…/payment`) | `8006` | |
@@ -600,8 +615,9 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 |---|---|---|
 | `INSUFFICIENT_CREDITS` | 402 | Balance is below the cost of the AI request |
 | `INVALID_NAME` | 400 | The file or folder name failed the name check |
-| `INVALID_PARENT` | 400 | `parentId` is missing, deleted, not a folder, or in another project |
+| `INVALID_PARENT` | 400 | `parentId` is deleted, not a folder, or in another project. (A `null` or missing `parentId` means the root, which is created if it is missing.) |
 | `DUPLICATE_NAME` | 409 | A sibling already has this name |
+| `FILE_CHANGED` | 409 | The save's `baseUpdatedAt` is stale: the file changed since the editor loaded it. The body carries `current`, the file as it is now (§5). |
 | `DUPLICATE` | 409 | Any other unique-index conflict (MongoDB error 11000) |
 | `INVALID_PLAN` | 400 | Unknown plan key |
 | `INVALID_SIGNATURE` | 400 | The Razorpay signature doesn't match |

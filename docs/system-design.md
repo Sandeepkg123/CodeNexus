@@ -276,7 +276,7 @@ sequenceDiagram
 
 ### 6.2 Create and open a project
 
-1. `POST /api/project { name, description }` returns a Project. Then `POST /api/file/create-root-folder { projectId, name }`.
+1. `POST /api/project { name, description }` returns a Project. The project service creates its root folder (`create-root-folder`) itself; if that fails, the file service creates the root on first use. **Change:** the browser doesn't send a second request for it.
 2. Go to `/project/:id`:
    - `GET /api/project/:id` updates `lastOpenedAt`.
    - `GET /api/file/tree/:id` returns `[root]`.
@@ -329,6 +329,7 @@ sequenceDiagram
     participant G as Gateway
     participant R as Redis
     participant T as Terminal
+    participant P as Project
     participant F as File
     B->>G: GET /socket.io/?EIO=4&transport=websocket (Upgrade, cookie)
     G->>R: GET session:{cookie}
@@ -338,8 +339,13 @@ sequenceDiagram
         G->>T: proxy upgrade + x-user-id
         T-->>B: connected
         B->>T: terminal:init {projectId, cols, rows}
+        Note over T: one init at a time per socket
+        T->>P: GET /:projectId/access (x-user-id from handshake)
+        alt 404
+            T-->>B: terminal:data "Project not found" (red)
+        end
         T->>F: GET /tree/:projectId (x-user-id from handshake)
-        T->>T: sync files to WORKSPACE_ROOT/{projectId}, delete removed ones
+        T->>T: sync files to WORKSPACE_ROOT/{userId}/{projectId}, delete removed ones (queued per workspace)
         T->>T: pty.spawn(bash, cwd=workspace, env=allowlist)
         T-->>B: terminal:ready {cols, rows}
         B->>T: terminal:resize / terminal:write (keystrokes)
@@ -347,6 +353,7 @@ sequenceDiagram
         B->>T: terminal:sync (after any file change in the IDE)
         T->>F: GET /tree/:projectId, then rewrite changed files
         T-->>B: terminal:synced
+        T-->>B: terminal:exit {exitCode, reason} (shell exited, or idle timeout)
     end
 ```
 
@@ -421,7 +428,7 @@ All schemas, indexes and Redis keys are in [database-design.md](database-design.
 | The shell reading service secrets (if it were given `{...process.env}`) | The pty env is an **allowlist**: `PATH`, `HOME`, `TERM=xterm-256color`, `LANG`, `USER`. The terminal task holds no DB or payment secrets at all. |
 | The shell calling internal services directly (`curl http://file:8003/tree/<id> -H 'x-user-id: <anyone>'`) | The terminal task sits inside `ecs-sg`, so its shell can reach ports 8001–8006 and forge any identity. The env allowlist does **not** stop this. The fix is the P2 sandbox: shells run in their own security group with no route to `ecs-sg`. **Until then the terminal is not safe on a shared deployment**: run it locally, or deploy it only for a private demo whose URL isn't shared (D4). |
 | The shell escaping into other users' workspaces or the host | P1: an unprivileged OS user, `cwd` locked to the workspace, idle and CPU timeouts. **P2 (required before public launch): one container per session** (Fargate task, gVisor or Firecracker) with no IAM role and egress limited to the npm registry. |
-| Path traversal while writing the tree to disk | Name rules (no `/`, `\`, `..`), plus a `path.resolve` check that every path stays inside `WORKSPACE_ROOT/<projectId>` |
+| Path traversal while writing the tree to disk | Name rules (no `/`, `\`, `..`), plus a `path.resolve` check that every path stays inside `WORKSPACE_ROOT/<userId>/<projectId>` |
 | Stealing a session cookie | `httpOnly`, `secure` in production, `sameSite` (§1.2 of the API doc). Random UUID ids with a 7-day lifetime. |
 | CSRF | SameSite cookies. Same-origin deployment is recommended. State-changing routes take JSON bodies (`Content-Type: application/json`, which needs a CORS preflight). |
 | Forging a payment | HMAC-SHA256 checked with `timingSafeEqual`, an atomic status change, and credits going to `payment.userId` only |

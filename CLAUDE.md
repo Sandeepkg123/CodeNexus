@@ -84,7 +84,7 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
   - The server writes `event: <type>\ndata: <json>\n\n`, plus a `: ping` heartbeat every 15 s.
   - The event names are fixed: `start`, `tool_start`, `folder_created`, `file_created`, `file_updated`, `file_deleted`, `message`, `done`, `error`.
 - **Socket.IO (terminal):**
-  - `terminal:init {projectId, cols, rows}`, `terminal:ready`, `terminal:data`, `terminal:write`, `terminal:resize`, `terminal:sync` / `terminal:synced` (re-sync after file changes).
+  - `terminal:init {projectId, cols, rows}`, `terminal:ready`, `terminal:data`, `terminal:write`, `terminal:resize`, `terminal:sync` / `terminal:synced` (re-sync after file changes), `terminal:exit {exitCode, reason: "exited" | "idle"}` (the shell is gone).
   - The client always connects **through the gateway** with `transports: ["websocket"]`.
 - **AI tools:**
   - They are closures over `{ projectId, userId }` and return JSON strings.

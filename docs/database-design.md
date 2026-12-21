@@ -13,7 +13,7 @@ Related: [system-design.md](system-design.md) · [api-design.md](api-design.md) 
 |---|---|---|
 | **MongoDB**: one cluster (Atlas), one *database per service* | Users, projects, files, payments, credit ledger | auth, project, file, payment |
 | **Redis**: one instance (Docker locally, ElastiCache on AWS) | Sessions, session index, project list cache | gateway (read), auth (write), project (cache) |
-| **Local disk** of the terminal task | Temporary copy of a project for the shell (`WORKSPACE_ROOT/<projectId>`) | terminal |
+| **Local disk** of the terminal task | Temporary copy of a project for the shell (`WORKSPACE_ROOT/<userId>/<projectId>`) | terminal |
 
 ```mermaid
 erDiagram
@@ -53,6 +53,7 @@ erDiagram
         string content
         number size
         bool isDeleted
+        bool isRoot
     }
     PAYMENT {
         ObjectId id PK
@@ -192,6 +193,7 @@ const fileSchema = new mongoose.Schema({
   content:   { type: String, default: "" },
   size:      { type: Number, default: 0 },           // bytes, Buffer.byteLength(content)
   isDeleted: { type: Boolean, default: false },
+  isRoot:    { type: Boolean },                       // true only on the root folder; unset elsewhere (no default)
 }, { timestamps: true });
 
 fileSchema.index({ projectId: 1, owner: 1, isDeleted: 1 });               // tree query
@@ -200,14 +202,21 @@ fileSchema.index(                                                         // Cha
   { owner: 1, projectId: 1, parentId: 1, name: 1 },                       // owner first: see below
   { unique: true, partialFilterExpression: { isDeleted: false } }
 );
+fileSchema.index(                                                         // Change: one live root per project
+  { owner: 1, projectId: 1 },
+  { unique: true, partialFilterExpression: { isRoot: true, isDeleted: false } }
+);
 ```
 
 `owner` leads the unique index so the uniqueness is scoped to the owner: a request from another user, which the ownership rule already turns into a 404, can never hold or block a name inside a project it doesn't own.
 
 Invariants
 1. **One root folder per project.**
-   - The root has `parentId: null`, `type: "folder"`, and its name is the project name.
-   - It is created by `create-root-folder` when the project is created. The call is idempotent.
+   - The root has `parentId: null`, `type: "folder"`, `isRoot: true`, and its name is the project name.
+   - It is created by `create-root-folder`, which the project service calls when the project is created. The call is idempotent and checks project ownership.
+   - **Change:** the unique partial index on `{ owner, projectId }` (where `isRoot: true` and not deleted) makes creation race-safe: when two requests create it at once, one gets error 11000 and returns the other's root.
+   - A project without a root (the project service's call failed) gets one on its first `create-file` or `create-folder` with a `null` parent.
+   - **Backfill:** at startup the file service marks roots from before `isRoot` existed (`parentId: null`, `type: "folder"`, `isRoot` unset), oldest first, without touching `updatedAt`. If a project has two live roots, the index rejects the second, which gets `isRoot: false`. Root lookups prefer `isRoot: true` and fall back to the oldest unmarked root, so they work before the backfill too.
 2. **Folders don't hold content.** For a folder, `content` is `""`, `size` is 0 and `language` is `"plaintext"`.
 3. **A parent is always a folder** in the same `projectId` with the same `owner`.
 4. **Soft delete.** `isDeleted: true` hides a node, and deleting a folder also marks every descendant deleted.
@@ -223,8 +232,8 @@ The tree is built in memory from one query, `find({ projectId, owner, isDeleted:
 const map = new Map(); const roots = [];
 for (const f of files) map.set(String(f._id), { ...f, children: [] });
 for (const node of map.values()) {
-  const parent = node.parentId && map.get(String(node.parentId));
-  parent ? parent.children.push(node) : roots.push(node);
+  if (node.parentId == null) { roots.push(node); continue; }
+  map.get(String(node.parentId))?.children.push(node);   // Change: an orphan (parent deleted or missing) is dropped, not a root
 }
 // sort each children[]: folders first, then name (case-insensitive)
 return roots;            // normally [rootFolder]
@@ -317,8 +326,8 @@ Notes
 
 | Path | Contents | Lifetime |
 |---|---|---|
-| `WORKSPACE_ROOT/<projectId>/` | The project's files as they were at `terminal:init`. The root folder's *children* are written straight into this directory. | Until the task restarts. With Fargate's ephemeral storage, everything is lost on redeploy. |
-| `WORKSPACE_ROOT/.manifests/<projectId>.json` | The relative paths written by the last sync | Same as the workspace |
+| `WORKSPACE_ROOT/<userId>/<projectId>/` | The project's files as of the last sync (`terminal:init`, then `terminal:sync` after each change). The root folder's *children* are written straight into this directory. **Change:** one folder per user and project; older flat `WORKSPACE_ROOT/<projectId>/` folders are no longer used and can be deleted. | Until the task restarts. With Fargate's ephemeral storage, everything is lost on redeploy. |
+| `WORKSPACE_ROOT/.manifests/<userId>/<projectId>.json` | The relative paths written by the last sync | Same as the workspace |
 
 - **One-way sync, DB → disk**, at init only.
 - Files the shell creates (`node_modules`, build output) are **not** saved back to MongoDB. Edits made in the editor afterwards don't reach disk until the next init.
