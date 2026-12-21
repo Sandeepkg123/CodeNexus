@@ -1,16 +1,20 @@
 // Sync a project's files from the file service onto disk for the shell.
 //
-// Layout:
-//   WORKSPACE_ROOT/<projectId>/            the files (root folder's children)
-//   WORKSPACE_ROOT/.manifests/<id>.json    paths written by the last sync
+// Layout (one workspace per user and project, so two users never share a folder):
+//   WORKSPACE_ROOT/<userId>/<projectId>/                  the files (root folder's children)
+//   WORKSPACE_ROOT/.manifests/<userId>/<projectId>.json   paths written by the last sync
 //
 // The manifest lets a re-sync delete files that were removed in the editor,
 // without touching what the shell created (node_modules, build output).
 // (Only ever writing files would leave deleted ones on disk.)
+//
+// Syncs of one workspace run one at a time, even from different sockets (two
+// tabs on one project), so two syncs never write or delete in the same folder at once.
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import axios from "axios";
+import { isValidId } from "../../../shared/http.js";
 import { nameError } from "../../../shared/names.js";
 
 export const WORKSPACE_ROOT = path.resolve(process.env.WORKSPACE_ROOT || path.join(os.tmpdir(), "codenexus"));
@@ -19,8 +23,21 @@ const MANIFEST_DIR = path.join(WORKSPACE_ROOT, ".manifests");
 
 export class WorkspaceError extends Error {}
 
-export function workspaceDir(projectId) {
-  return path.join(WORKSPACE_ROOT, projectId);
+function checkIds(userId, projectId) {
+  // Both become path segments, so they must be plain ObjectIds.
+  if (!isValidId(String(userId)) || !isValidId(String(projectId))) {
+    throw new WorkspaceError("Invalid workspace id");
+  }
+}
+
+export function workspaceDir(userId, projectId) {
+  checkIds(userId, projectId);
+  return path.join(WORKSPACE_ROOT, String(userId), String(projectId));
+}
+
+function manifestPath(userId, projectId) {
+  checkIds(userId, projectId);
+  return path.join(MANIFEST_DIR, String(userId), `${projectId}.json`);
 }
 
 /** The project tree as a raw array (the file service returns TreeNode[], not { tree }). */
@@ -68,9 +85,9 @@ async function ensureDirInside(root, dir) {
   }
 }
 
-async function readManifest(projectId) {
+async function readManifest(file) {
   try {
-    const raw = await fs.readFile(path.join(MANIFEST_DIR, `${projectId}.json`), "utf8");
+    const raw = await fs.readFile(file, "utf8");
     const paths = JSON.parse(raw);
     return Array.isArray(paths) ? paths : [];
   } catch {
@@ -78,9 +95,23 @@ async function readManifest(projectId) {
   }
 }
 
-async function writeManifest(projectId, paths) {
-  await fs.mkdir(MANIFEST_DIR, { recursive: true });
-  await fs.writeFile(path.join(MANIFEST_DIR, `${projectId}.json`), JSON.stringify(paths), "utf8");
+async function writeManifest(file, paths) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, JSON.stringify(paths), "utf8");
+}
+
+// workspace dir -> the tail of its queue of syncs. The tail never rejects.
+const syncQueues = new Map();
+
+/** Run task after every sync already queued for this workspace. */
+function serialized(dir, task) {
+  const run = (syncQueues.get(dir) ?? Promise.resolve()).then(task);
+  const tail = run.catch(() => {});
+  syncQueues.set(dir, tail);
+  tail.then(() => {
+    if (syncQueues.get(dir) === tail) syncQueues.delete(dir);
+  });
+  return run;
 }
 
 /** True when the file on disk already holds exactly this content. */
@@ -93,22 +124,29 @@ async function isSameContent(target, stat, content) {
 
 /**
  * Write the project to disk. Returns { root, fileCount }.
- * Throws WorkspaceError for "not found" or unsafe content.
+ * Throws WorkspaceError for unsafe content. The caller checks ownership first
+ * (terminal:init asks the project service), so an empty tree is an owned
+ * project without files (e.g. its root folder was never created): it syncs
+ * as an empty workspace.
  */
 export async function syncProject({ projectId, userId }) {
+  const root = workspaceDir(userId, projectId);
+  return serialized(root, () => syncNow({ projectId, userId, root }));
+}
+
+async function syncNow({ projectId, userId, root }) {
   const tree = await fetchTree({ projectId, userId });
-  if (!tree.length) throw new WorkspaceError("Project not found");
 
   // A single root folder: its children go straight into the workspace.
   const nodes = tree.length === 1 && tree[0].type === "folder" ? tree[0].children ?? [] : tree;
   const entries = flatten(nodes);
 
-  const root = workspaceDir(projectId);
   await fs.mkdir(root, { recursive: true });
+  const manifest = manifestPath(userId, projectId);
 
   // Remove files from the previous sync that no longer exist in the editor.
   const current = new Set(entries.filter((e) => e.type === "file").map((e) => e.rel));
-  for (const rel of await readManifest(projectId)) {
+  for (const rel of await readManifest(manifest)) {
     if (current.has(rel)) continue;
     try {
       await fs.rm(inside(root, rel), { force: true });
@@ -133,6 +171,6 @@ export async function syncProject({ projectId, userId }) {
     await fs.writeFile(target, entry.content, "utf8");
   }
 
-  await writeManifest(projectId, [...current]);
+  await writeManifest(manifest, [...current]);
   return { root, fileCount: current.size };
 }
