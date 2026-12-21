@@ -24,6 +24,12 @@ export async function updateFile(id, { name, content, baseUpdatedAt }) {
   return data;
 }
 
+/** Move a file or folder into another folder of its project (null = the root). Keeps updatedAt. */
+export async function moveFile(id, parentId) {
+  const { data } = await api.post(`/api/file/move/${id}`, { parentId });
+  return data;
+}
+
 export async function deleteFile(id) {
   const { data } = await api.delete(`/api/file/${id}`);
   return data;

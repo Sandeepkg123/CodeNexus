@@ -16,7 +16,7 @@ import AIChat from "../components/AIChat.jsx";
 import BottomPanel from "../components/BottomPanel.jsx";
 import FullScreenLoader from "../components/FullScreenLoader.jsx";
 import { getProject } from "../features/project.js";
-import { createFile, createFolder, createRootFolder, deleteFile, getFile, getTree, updateFile } from "../features/file.js";
+import { createFile, createFolder, createRootFolder, deleteFile, getFile, getTree, moveFile, updateFile } from "../features/file.js";
 import { errorMessage } from "../utils/axios.js";
 import { setCurrentProject } from "../redux/projectSlice.js";
 import { useMediaQuery } from "../hooks/useMediaQuery.js";
@@ -775,6 +775,15 @@ export default function ProjectPage() {
       toast.error(errorMessage(err, "Could not delete"));
     }
   }, [applyTabs, reloadTree]);
+  const handleMove = useCallback(async (node, parentId) => {
+    try {
+      await moveFile(node._id, parentId);
+      await reloadTree(); // also re-syncs the terminal (filesVersion) and the preview
+    } catch (err) {
+      toast.error(errorMessage(err, `Could not move "${node.name}"`));
+      reloadTree().catch(() => {});
+    }
+  }, [reloadTree]);
   const refreshTree = useCallback(() => reloadTree().catch(() => toast.error("Could not refresh")), [reloadTree]);
 
   // The AI changed files: refresh the tree (debounced), reload untouched open tabs, flag edited ones
@@ -941,6 +950,7 @@ export default function ProjectPage() {
           onCreate={handleCreate}
           onRename={handleRename}
           onDelete={handleDelete}
+          onMove={handleMove}
           onRefresh={refreshTree}
           onSearch={openSearch}
         />

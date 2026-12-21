@@ -1,6 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Ellipsis, FilePlus2, Folder, FolderOpen, FolderPlus, Pencil, RefreshCw, Search, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Ellipsis, FilePlus2, Folder, FolderInput, FolderOpen, FolderPlus, Pencil, RefreshCw, Search, Trash2 } from "lucide-react";
 import { fileIcon } from "../utils/fileIcons.js";
+import { useDialog } from "../hooks/useDialog.js";
+
+const DRAG_TYPE = "application/x-codenexus-node";
 
 const INVALID_NAME = /[/\\]/;
 
@@ -58,7 +61,7 @@ function NameInput({ initial = "", depth, icon: Icon, onSubmit, onCancel }) {
 }
 
 function TreeNode({ node, depth, ctx }) {
-  const { expanded, toggle, activeFileId, onOpenFile, openMenu, openMenuFromButton, pending, setPending, onCreate, onRename } = ctx;
+  const { expanded, toggle, activeFileId, onOpenFile, openMenu, openMenuFromButton, pending, setPending, onCreate, onRename, drag } = ctx;
   const isFolder = node.type === "folder";
   const isOpen = expanded.has(node._id);
   const renaming = pending?.mode === "rename" && pending.node._id === node._id;
@@ -85,7 +88,18 @@ function TreeNode({ node, depth, ctx }) {
     <div>
       <div
         data-node-id={node._id}
-        className={`group flex items-center transition ${activeFileId === node._id ? "bg-accent/15 text-white" : "text-slate-300 hover:bg-panel-2"}`}
+        draggable={Boolean(drag)}
+        onDragStart={(e) => drag?.start(e, node)}
+        onDragEnd={() => drag?.end()}
+        onDragOver={(e) => drag?.over(e, node)}
+        onDrop={(e) => drag?.drop(e, node)}
+        className={`group flex items-center transition ${
+          drag?.targetId === node._id && isFolder
+            ? "bg-accent/25 text-white ring-1 ring-inset ring-accent"
+            : activeFileId === node._id
+              ? "bg-accent/15 text-white"
+              : "text-slate-300 hover:bg-panel-2"
+        }`}
       >
         <button
           onClick={() => (isFolder ? toggle(node._id) : onOpenFile(node))}
@@ -151,8 +165,9 @@ function parentMap(nodes, parent = null, out = new Map()) {
  * onCreate(type, parentId, name), onRename(node, name) and onDelete(node) return false on failure.
  * Folders open to show the active file and every id in reveal.ids (files the AI just created);
  * reveal is { ids, key } and key changes for each new request. onSearch switches to search in files.
+ * onMove(node, folderId) moves a node (drag a row onto a folder or the empty area, or "Move to…").
  */
-function FileExplorer({ tree, activeFileId, reveal, onOpenFile, onCreate, onRename, onDelete, onRefresh, onSearch }) {
+function FileExplorer({ tree, activeFileId, reveal, onOpenFile, onCreate, onRename, onDelete, onMove, onRefresh, onSearch }) {
   const root = tree?.[0];
   const [expanded, setExpanded] = useState(() => new Set());
   const [menu, setMenu] = useState(null); // { x, y, node, fromButton }
@@ -161,6 +176,9 @@ function FileExplorer({ tree, activeFileId, reveal, onOpenFile, onCreate, onRena
   const listRef = useRef(null);
   const menuRef = useRef(null);
   const menuOpener = useRef(null);
+  const [dragging, setDragging] = useState(null); // the node being dragged
+  const [dropTargetId, setDropTargetId] = useState(null); // folder that would receive it
+  const [moving, setMoving] = useState(null); // node shown in the "Move to…" picker
 
   // Open every folder above these ids (the root's children are always shown).
   function expandTo(ids) {
@@ -257,7 +275,65 @@ function FileExplorer({ tree, activeFileId, reveal, onOpenFile, onCreate, onRena
     setPending({ mode, parentId: parent._id });
   }
 
-  const ctx = { expanded, toggle, activeFileId, onOpenFile, openMenu, openMenuFromButton, pending, setPending, onCreate, onRename };
+  // Where node can go: any folder except its current parent, itself and anything inside it.
+  function canMoveInto(node, folderId) {
+    if (!node || !folderId || folderId === parents.get(node._id)) return false;
+    for (let id = folderId; id; id = parents.get(id)) if (id === node._id) return false;
+    return true;
+  }
+
+  // Dropping on a file means its folder; on the empty area, the root.
+  const folderOf = (node) => (node.type === "folder" ? node._id : parents.get(node._id));
+
+  function dropOn(e, folderId) {
+    if (!dragging) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const node = dragging;
+    setDragging(null);
+    setDropTargetId(null);
+    if (canMoveInto(node, folderId)) {
+      if (folderId !== root?._id) setExpanded((prev) => new Set(prev).add(folderId));
+      onMove(node, folderId);
+    }
+  }
+
+  const drag = onMove && {
+    targetId: dropTargetId,
+    start(e, node) {
+      if (node._id === root?._id) return e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData(DRAG_TYPE, node._id);
+      setDragging(node);
+    },
+    end() {
+      setDragging(null);
+      setDropTargetId(null);
+    },
+    over(e, node) {
+      if (!dragging) return;
+      const folderId = folderOf(node);
+      e.stopPropagation();
+      if (canMoveInto(dragging, folderId)) {
+        e.preventDefault(); // allows the drop
+        e.dataTransfer.dropEffect = "move";
+        if (dropTargetId !== folderId) setDropTargetId(folderId);
+      } else if (dropTargetId !== null) setDropTargetId(null);
+    },
+    drop(e, node) {
+      dropOn(e, folderOf(node));
+    },
+  };
+
+  function startMove(node) {
+    setMenu(null);
+    // Focus the row first, so closing the picker returns focus to it.
+    listRef.current?.querySelector(`[data-node-id="${CSS.escape(String(node._id))}"] button`)?.focus();
+    setMoving(node);
+  }
+
+  const ctx = { expanded, toggle, activeFileId, onOpenFile, openMenu, openMenuFromButton, pending, setPending, onCreate, onRename, drag };
   const menuTarget = menu?.node;
   const targetFolder = menuTarget?.type === "folder" ? menuTarget : root;
   // The "⋯" menu of a file offers only what applies to it; right-click keeps "new" (in the root) too.
@@ -287,7 +363,16 @@ function FileExplorer({ tree, activeFileId, reveal, onOpenFile, onCreate, onRena
         </div>
       </div>
 
-      <div ref={listRef} className="flex-1 overflow-auto py-1" onContextMenu={(e) => root && openMenu(e, root)}>
+      <div
+        ref={listRef}
+        className={`flex-1 overflow-auto py-1 transition ${dropTargetId && dropTargetId === root?._id ? "bg-accent/10 ring-1 ring-inset ring-accent/60" : ""}`}
+        onContextMenu={(e) => root && openMenu(e, root)}
+        onDragOver={(e) => root && drag?.over(e, root)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) setDropTargetId(null);
+        }}
+        onDrop={(e) => root && dropOn(e, root._id)}
+      >
         {root && pending && pending.mode !== "rename" && pending.parentId === root._id && (
           <NameInput
             depth={0}
@@ -327,16 +412,97 @@ function FileExplorer({ tree, activeFileId, reveal, onOpenFile, onCreate, onRena
             <>
               {showCreate && <div className="my-1 border-t border-line" />}
               <MenuItem icon={Pencil} label="Rename" onClick={() => { setMenu(null); setPending({ mode: "rename", node: menuTarget }); }} />
+              {onMove && <MenuItem icon={FolderInput} label="Move to…" onClick={() => startMove(menuTarget)} />}
               <MenuItem icon={Trash2} label="Delete" danger onClick={() => { setMenu(null); onDelete(menuTarget); }} />
             </>
           )}
         </div>
+      )}
+
+      {moving && root && (
+        <MovePicker
+          node={moving}
+          root={root}
+          canMoveInto={canMoveInto}
+          onPick={(folderId) => {
+            const node = moving;
+            setMoving(null);
+            if (folderId !== root._id) setExpanded((prev) => new Set(prev).add(folderId));
+            onMove(node, folderId);
+          }}
+          onClose={() => setMoving(null)}
+        />
       )}
     </div>
   );
 }
 
 export default memo(FileExplorer);
+
+/** Every folder of the tree with its path, root first: [{ id, path, depth }]. */
+function folderList(root) {
+  const out = [{ id: root._id, path: root.name, depth: 0 }];
+  const walk = (nodes, prefix, depth) => {
+    for (const node of nodes ?? []) {
+      if (node.type !== "folder") continue;
+      const path = `${prefix}/${node.name}`;
+      out.push({ id: node._id, path, depth });
+      walk(node.children, path, depth + 1);
+    }
+  };
+  walk(root.children, root.name, 1);
+  return out;
+}
+
+/** "Move to…": pick the destination folder (for touch screens and the keyboard). */
+function MovePicker({ node, root, canMoveInto, onPick, onClose }) {
+  const ref = useRef(null);
+  useDialog(ref, true, onClose);
+  const folders = useMemo(() => folderList(root).filter((f) => canMoveInto(node, f.id)), [root, node, canMoveInto]);
+
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="move-picker-title"
+        tabIndex={-1}
+        className="flex max-h-[70vh] w-full max-w-sm flex-col rounded-xl border border-line bg-panel shadow-2xl outline-none"
+      >
+        <div className="border-b border-line px-4 py-3">
+          <h2 id="move-picker-title" className="truncate text-sm font-semibold text-white">
+            Move “{node.name}” to…
+          </h2>
+        </div>
+        <div className="flex-1 overflow-auto py-1">
+          {folders.length ? (
+            folders.map((f, i) => (
+              <button
+                key={f.id}
+                data-autofocus={i === 0 ? "" : undefined}
+                onClick={() => onPick(f.id)}
+                title={f.path}
+                style={{ paddingLeft: 12 + f.depth * 12 }}
+                className="flex w-full items-center gap-2 py-1.5 pr-3 text-left text-sm text-slate-200 outline-none transition hover:bg-panel-2 focus-visible:bg-panel-2"
+              >
+                <Folder className="h-4 w-4 shrink-0 text-sky-400" />
+                <span className="truncate">{f.depth === 0 ? `${f.path} (top level)` : f.path.split("/").pop()}</span>
+              </button>
+            ))
+          ) : (
+            <p className="px-4 py-6 text-center text-xs text-muted">No other folder to move it to. Create a folder first.</p>
+          )}
+        </div>
+        <div className="flex justify-end border-t border-line px-3 py-2">
+          <button onClick={onClose} className="rounded-md px-3 py-1.5 text-sm text-muted hover:bg-panel-2 hover:text-white">
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function MenuItem({ icon: Icon, label, onClick, danger }) {
   return (
