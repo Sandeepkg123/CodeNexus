@@ -2,6 +2,8 @@ import File, { MAX_CONTENT_BYTES } from "../models/File.js";
 import { HttpError, isValidId, requireUserId } from "../../../shared/http.js";
 import { extensionOf, languageOf, nameError } from "../../../shared/names.js";
 import { buildTree, collectSubtreeIds } from "../lib/tree.js";
+import { getProjectAccess } from "../lib/projects.js";
+import { ensureRoot, findRoot, healRoot } from "../lib/roots.js";
 
 const live = { isDeleted: false };
 
@@ -30,21 +32,17 @@ function requireProjectId(raw) {
   return raw;
 }
 
-async function findRoot(owner, projectId) {
-  return File.findOne({ owner, projectId, parentId: null, type: "folder", ...live });
-}
-
 /**
  * Resolve the parent folder for a new node. A null or missing parentId means
  * the project's root folder (the AI's create_folder tool depends on this).
+ * A missing root is created on the spot (after an ownership check), so a
+ * project whose root was never made still works.
  */
 async function resolveParent(owner, projectId, parentId) {
-  const parent =
-    parentId === null || parentId === undefined || parentId === ""
-      ? await findRoot(owner, projectId)
-      : isValidId(parentId)
-        ? await File.findOne({ _id: parentId, owner, projectId, ...live })
-        : null;
+  if (parentId === null || parentId === undefined || parentId === "") {
+    return (await findRoot(owner, projectId)) ?? (await healRoot({ owner, projectId }));
+  }
+  const parent = isValidId(parentId) ? await File.findOne({ _id: parentId, owner, projectId, ...live }) : null;
   if (!parent || parent.type !== "folder") {
     throw new HttpError(400, "parentId must be a folder in this project", "INVALID_PARENT");
   }
@@ -59,25 +57,18 @@ function duplicateName(err) {
 }
 
 // POST /create-root-folder  { projectId, name }  (idempotent)
+// The project service calls this right after creating a project. Only the
+// project's owner may create its root (404 otherwise); the unique isRoot
+// index makes concurrent calls return the same root.
 export async function createRootFolder(req, res, next) {
   try {
     const owner = requireUserId(req);
     const projectId = requireProjectId(req.body?.projectId);
     const name = cleanName(req.body?.name);
+    await getProjectAccess({ owner, projectId });
 
-    const existing = await findRoot(owner, projectId);
-    if (existing) return res.json(existing);
-
-    try {
-      const root = await File.create({ owner, projectId, parentId: null, name, type: "folder" });
-      return res.status(201).json(root);
-    } catch (err) {
-      if (err.code === 11000) {
-        const raced = await findRoot(owner, projectId);
-        if (raced) return res.json(raced);
-      }
-      throw err;
-    }
+    const { root, created } = await ensureRoot({ owner, projectId, name });
+    return res.status(created ? 201 : 200).json(root);
   } catch (err) {
     next(err);
   }

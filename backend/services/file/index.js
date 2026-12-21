@@ -5,6 +5,7 @@ import morgan from "morgan";
 import { connectDB } from "../../shared/db.js";
 import { errorHandler, listenHost, notFound } from "../../shared/http.js";
 import fileRoutes from "./routes/file.routes.js";
+import { backfillRootFlags } from "./lib/roots.js";
 
 const PORT = Number(process.env.PORT) || 8003;
 
@@ -21,6 +22,9 @@ app.use(errorHandler);
 
 try {
   await connectDB();
+  // Mark root folders created before isRoot existed. A failure is logged, not
+  // fatal: root lookups also find unmarked roots.
+  await backfillRootFlags().catch((err) => console.error(`[file] isRoot backfill failed: ${err.message}`));
   app.listen(PORT, listenHost(), () => console.log(`[file] listening on :${PORT}`));
 } catch (err) {
   console.error(`[file] failed to start: ${err.message}`);

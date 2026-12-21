@@ -120,6 +120,7 @@ services:
       <<: *common-env
       PORT: "8003"
       MONGODB_URI: ${FILE_MONGODB_URI:-mongodb://mongo:27017/file?directConnection=true}
+      PROJECT_SERVICE_URL: http://project:8002
 
   ai:
     <<: *backend

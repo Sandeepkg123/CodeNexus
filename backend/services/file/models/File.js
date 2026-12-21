@@ -15,6 +15,9 @@ const fileSchema = new mongoose.Schema(
     content: { type: String, default: "" },
     size: { type: Number, default: 0 }, // bytes (UTF-8)
     isDeleted: { type: Boolean, default: false },
+    // true only on the project's root folder. No default on purpose: other nodes
+    // leave it unset, and the startup backfill finds old roots by its absence.
+    isRoot: { type: Boolean },
   },
   { timestamps: true }
 );
@@ -28,6 +31,11 @@ fileSchema.index({ parentId: 1, isDeleted: 1 });
 fileSchema.index(
   { owner: 1, projectId: 1, parentId: 1, name: 1 },
   { unique: true, partialFilterExpression: { isDeleted: false } }
+);
+// One live root folder per project, so concurrent root creates can't both win.
+fileSchema.index(
+  { owner: 1, projectId: 1 },
+  { unique: true, partialFilterExpression: { isRoot: true, isDeleted: false } }
 );
 
 export default mongoose.model("File", fileSchema);
