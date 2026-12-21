@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useDispatch } from "react-redux";
 import { useNavigate } from "react-router-dom";
-import { Bot, CircleAlert, Loader2, Send, Sparkles, Square, User } from "lucide-react";
+import { ArrowDown, Bot, CircleAlert, FileCheck2, Loader2, RotateCcw, Send, Sparkles, Square, User } from "lucide-react";
 
 import ToolBadge, { TOOL_META } from "./ToolBadge.jsx";
+import Markdown from "./Markdown.jsx";
 import { SERVER_URL, notifySessionExpired } from "../utils/axios.js";
 import { readEventStream } from "../utils/sse.js";
 import { setCredits } from "../redux/userSlice.js";
@@ -14,35 +15,55 @@ const MAX_HISTORY_MESSAGES = 6;
 
 const STREAM_LOST = "Connection lost before the AI finished. Your files may have changed.";
 
+// Errors worth one click to try again: busy models, a failed or empty run.
+const RETRYABLE = new Set(["AI_BUSY", "AI_FAILED", "AI_EMPTY"]);
+
+// Within this many pixels of the bottom, new text keeps the chat scrolled down.
+const PIN_THRESHOLD_PX = 80;
+
 const SUGGESTIONS = [
   "Build a digital clock with HTML, CSS and JS",
   "Create a todo app with local storage",
   "Make a React landing page with Vite",
 ];
 
-/** Light formatting for AI text: `code` spans and line breaks. */
-function RichText({ text }) {
-  const parts = text.split(/(`[^`\n]+`)/g);
-  return (
-    <div className="chat-content whitespace-pre-wrap break-words">
-      {parts.map((part, i) => (part.startsWith("`") && part.endsWith("`") ? <code key={i}>{part.slice(1, -1)}</code> : part))}
-    </div>
-  );
-}
+/** What the agent is doing, for the status line: "Writing index.html", "Editing App.jsx"… */
+const STEP_LABELS = {
+  get_tree: () => "Reading the project structure",
+  get_file: (f) => (f ? `Reading ${f}` : "Reading a file"),
+  edit_file: (f) => (f ? `Editing ${f}` : "Editing a file"),
+  create_file: (f) => (f ? `Writing ${f}` : "Writing a file"),
+  update_file: (f) => (f ? `Rewriting ${f}` : "Rewriting a file"),
+  create_folder: (f) => (f ? `Creating folder ${f}` : "Creating a folder"),
+  delete_file: (f) => (f ? `Deleting ${f}` : "Deleting a file"),
+};
+const stepLabel = (tool, file) => (STEP_LABELS[tool] ?? (() => "Working"))(file);
+const lastSegment = (path) => (typeof path === "string" ? path.split("/").filter(Boolean).at(-1) : undefined);
 
-function Bubble({ message }) {
-  const isUser = message.role === "user";
+const Bubble = memo(function Bubble({ message, onRetry }) {
   if (message.role === "error") {
     return (
       <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">
         <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
-        <div>
+        <div className="min-w-0 flex-1">
           {message.content}
           {message.action}
+          {message.retry && onRetry && (
+            <button
+              onClick={() => onRetry(message.retry)}
+              className="mt-1.5 flex items-center gap-1.5 rounded-md border border-red-400/40 px-2 py-0.5 text-xs font-medium text-red-200 hover:bg-red-500/20"
+            >
+              <RotateCcw className="h-3 w-3" /> Retry
+            </button>
+          )}
         </div>
       </div>
     );
   }
+  if (message.role === "notice") {
+    return <div className="pl-10 text-xs text-muted">{message.content}</div>;
+  }
+  const isUser = message.role === "user";
   return (
     <div className={`flex items-start gap-2 ${isUser ? "flex-row-reverse" : ""}`}>
       <div
@@ -53,23 +74,59 @@ function Bubble({ message }) {
         {isUser ? <User className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
       </div>
       <div
-        className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${
-          isUser ? "rounded-tr-sm bg-accent/15 text-slate-100" : "rounded-tl-sm bg-panel-2 text-slate-200"
+        className={`min-w-0 max-w-[85%] rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${
+          isUser ? "whitespace-pre-wrap break-words rounded-tr-sm bg-accent/15 text-slate-100" : "rounded-tl-sm bg-panel-2 text-slate-200"
         }`}
       >
-        <RichText text={message.content} />
+        {isUser ? message.content : <Markdown text={message.content} />}
+        {message.streaming && <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-accent/70 align-middle" />}
       </div>
     </div>
   );
-}
+});
+
+/** End-of-run card: every file the run touched, once, newest operation last. Clicking opens it. */
+const ChangesCard = memo(function ChangesCard({ files, onOpen }) {
+  return (
+    <div className="ml-10 rounded-xl border border-line bg-panel-2/60 p-2.5 text-xs">
+      <div className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-200">
+        <FileCheck2 className="h-3.5 w-3.5 text-emerald-400" />
+        {files.length === 1 ? "1 file changed" : `${files.length} files changed`}
+      </div>
+      <ul className="space-y-0.5">
+        {files.map((f) => {
+          const meta = TOOL_META[f.op];
+          const Icon = meta.icon;
+          const canOpen = onOpen && f.op !== "file_deleted" && f.op !== "folder_created";
+          return (
+            <li key={f.id}>
+              <button
+                type="button"
+                disabled={!canOpen}
+                onClick={() => onOpen(f.id)}
+                className="flex w-full items-center gap-2 rounded px-1.5 py-0.5 text-left enabled:hover:bg-panel disabled:cursor-default"
+              >
+                <Icon className={`h-3.5 w-3.5 shrink-0 ${meta.color}`} />
+                <span className={`truncate ${f.op === "file_deleted" ? "text-muted line-through" : "text-slate-300"}`}>{f.name}</span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+});
 
 /**
- * Chat with the coding agent. Streams events from POST /api/ai/chat.
+ * Chat with the coding agent. Streams events from POST /api/ai/chat: the
+ * model's text arrives as `delta` events while it is written, and live steps
+ * (`tool_pending`, `tool_start`) drive the status line.
  * onFilesChanged(fileIds) runs after each file operation so the IDE can reload the tree and open tabs;
  * onFilesChanged(null) means "something may have changed": reload the tree and re-check every open tab.
  * onNavigate(path), when given, replaces navigate() so the IDE can warn about unsaved changes first.
+ * onOpenFile(fileId) opens a file in the editor; fileNameOf(fileId) names a file for the status line.
  */
-export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
+export default function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf }) {
   const dispatch = useDispatch();
   const routerNavigate = useNavigate();
   const navigate = onNavigate ?? routerNavigate;
@@ -77,44 +134,65 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [step, setStep] = useState(null); // status line while loading
+  const [pinned, setPinned] = useState(true); // follow new output
   const abortRef = useRef(null);
   const listRef = useRef(null);
+  const pinnedRef = useRef(true);
 
+  // Streamed text is buffered and applied once per animation frame, not once per chunk.
+  const pendingDelta = useRef(null); // { id, text }
+  const frame = useRef(0);
+
+  const flushDelta = useCallback(() => {
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
+    const pending = pendingDelta.current;
+    if (!pending) return;
+    pendingDelta.current = null;
+    setMessages((prev) => {
+      const last = prev.at(-1);
+      if (last?.role === "assistant" && last.streaming) {
+        // A new id is a new model attempt (the fallback chain switched models): start that bubble over.
+        const content = last.id === pending.id ? last.content + pending.text : pending.text;
+        return [...prev.slice(0, -1), { ...last, id: pending.id, content }];
+      }
+      return [...prev, { role: "assistant", id: pending.id, content: pending.text, streaming: true }];
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      cancelAnimationFrame(frame.current);
+    },
+    []
+  );
+
+  // Follow the output only while the user is at the bottom; scrolling up to read stops it.
   useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, loading]);
+    const list = listRef.current;
+    if (list && pinnedRef.current) list.scrollTop = list.scrollHeight;
+  }, [messages, loading, step]);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  function onScroll() {
+    const list = listRef.current;
+    if (!list) return;
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < PIN_THRESHOLD_PX;
+    if (atBottom !== pinnedRef.current) {
+      pinnedRef.current = atBottom;
+      setPinned(atBottom);
+    }
+  }
+
+  function jumpToLatest() {
+    pinnedRef.current = true;
+    setPinned(true);
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
+  }
 
   function push(message) {
     setMessages((prev) => [...prev, message]);
-  }
-
-  function onEvent(type, data) {
-    // done and error carry the balance after the deduction (or refund).
-    if (Number.isFinite(data?.credits)) dispatch(setCredits(data.credits));
-
-    if (TOOL_META[type]) {
-      const target = data.file || data.folder;
-      push({ role: "tool", toolType: type, detail: target?.name });
-      onFilesChanged?.(target?.id ? [target.id] : []);
-      return;
-    }
-    if (type === "message" && data.content) {
-      setMessages((prev) => {
-        const last = prev.at(-1);
-        if (last?.role === "assistant") return [...prev.slice(0, -1), { ...last, content: data.content }];
-        return [...prev, { role: "assistant", content: data.content }];
-      });
-      return;
-    }
-    if (type === "error") {
-      push({
-        role: "error",
-        content: data.message || "The AI request failed.",
-        action: data.refunded ? <span className="text-red-300/80"> Your credits were refunded.</span> : null,
-      });
-    }
   }
 
   async function send(text) {
@@ -128,13 +206,84 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
       .map(({ role, content }) => ({ role, content }));
 
     push({ role: "user", content: message });
-    setInput("");
+    if (text === undefined) setInput("");
     setLoading(true);
+    setStep("Thinking");
+    pinnedRef.current = true;
+    setPinned(true);
+
     const controller = new AbortController();
     abortRef.current = controller;
     // started: the event stream opened. finished: it ended with done or error, as every complete run does.
     let started = false;
     let finished = false;
+    // Files this run touched: id -> { id, name, op }. Shown as one card when the run ends.
+    const changed = new Map();
+
+    function onEvent(type, data) {
+      if (type === "delta") {
+        if (!data?.content) return;
+        const pending = pendingDelta.current;
+        if (pending && pending.id !== data.id) flushDelta();
+        if (pendingDelta.current) pendingDelta.current.text += data.content;
+        else pendingDelta.current = { id: data.id, text: data.content };
+        if (!frame.current) frame.current = requestAnimationFrame(flushDelta);
+        setStep((s) => (s === "Thinking" ? "Writing a reply" : s));
+        return;
+      }
+      // Every other event lands after the text before it.
+      flushDelta();
+
+      // done and error carry the balance after the deduction (or refund).
+      if (Number.isFinite(data?.credits)) dispatch(setCredits(data.credits));
+
+      if (type === "tool_pending") {
+        setStep(stepLabel(data.tool, lastSegment(data.file)));
+        return;
+      }
+      if (type === "tool_start") {
+        const args = data.args ?? {};
+        const file = lastSegment(args.path) ?? args.name ?? (args.fileId ? fileNameOf?.(args.fileId) : undefined);
+        setStep(stepLabel(data.tool, file));
+        return;
+      }
+      if (TOOL_META[type]) {
+        const target = data.file || data.folder;
+        push({ role: "tool", toolType: type, detail: target?.name, fileId: type === "file_created" || type === "file_updated" ? target?.id : null });
+        if (target?.id) {
+          const previous = changed.get(target.id);
+          // A file created and then edited in one run is still "created".
+          const op = previous?.op === "file_created" && type === "file_updated" ? "file_created" : type;
+          changed.delete(target.id); // re-insert, so the card lists files in the order they were last touched
+          changed.set(target.id, { id: target.id, name: target.name, op });
+        }
+        const ids = [target?.id, ...(data.createdFolders ?? []).map((f) => f.id)].filter(Boolean);
+        onFilesChanged?.(ids);
+        setStep("Thinking");
+        return;
+      }
+      if (type === "message" && data.content) {
+        setMessages((prev) => {
+          const last = prev.at(-1);
+          if (last?.role === "assistant") return [...prev.slice(0, -1), { ...last, content: data.content, streaming: false }];
+          return [...prev, { role: "assistant", content: data.content }];
+        });
+        return;
+      }
+      if (type === "done") {
+        const files = [...changed.values()].filter((f) => f.op !== "folder_created");
+        if (files.length) push({ role: "changes", files });
+        return;
+      }
+      if (type === "error") {
+        push({
+          role: "error",
+          content: data.message || "The AI request failed.",
+          action: data.refunded ? <span className="text-red-300/80"> Your credits were refunded.</span> : null,
+          retry: RETRYABLE.has(data.code) ? message : null,
+        });
+      }
+    }
 
     try {
       const res = await fetch(`${SERVER_URL}/api/ai/chat`, {
@@ -163,7 +312,7 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
             ),
           });
         } else {
-          push({ role: "error", content: body.message || `Request failed (${res.status})` });
+          push({ role: "error", content: body.message || `Request failed (${res.status})`, retry: res.status >= 500 ? message : null });
         }
         return;
       }
@@ -173,14 +322,19 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
         if (type === "done" || type === "error") finished = true;
         onEvent(type, data);
       });
-      if (!finished) push({ role: "error", content: STREAM_LOST });
+      flushDelta();
+      if (!finished) push({ role: "error", content: STREAM_LOST, retry: message });
     } catch (err) {
-      if (err.name === "AbortError") push({ role: "error", content: "Stopped." });
-      else if (started && !finished) push({ role: "error", content: STREAM_LOST });
-      else if (!finished) push({ role: "error", content: "Connection to the AI was lost. Please try again." });
+      flushDelta();
+      if (err.name === "AbortError") push({ role: "notice", content: "Stopped. Files already written are kept." });
+      else if (started && !finished) push({ role: "error", content: STREAM_LOST, retry: message });
+      else if (!finished) push({ role: "error", content: "Connection to the AI was lost. Please try again.", retry: message });
     } finally {
+      // A bubble left mid-stream (Stop, a dropped connection) is no longer being written.
+      setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
       abortRef.current = null;
       setLoading(false);
+      setStep(null);
       // Always re-read the balance: Stop or a dropped stream ends without a done/error event.
       refreshUser();
       // A run cut short may have written files whose events never arrived: re-check the tree and open tabs.
@@ -195,38 +349,53 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
         <span className="text-xs font-semibold uppercase tracking-wider text-muted">AI assistant</span>
       </div>
 
-      <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto p-3">
-        {messages.length === 0 && (
-          <div className="flex h-full flex-col items-center justify-center gap-4 px-2 text-center">
-            <div className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-to-br from-sky-500 to-violet-600 text-white">
-              <Bot className="h-6 w-6" />
+      <div className="relative min-h-0 flex-1">
+        <div ref={listRef} onScroll={onScroll} className="h-full space-y-3 overflow-y-auto p-3" aria-live="polite">
+          {messages.length === 0 && (
+            <div className="flex h-full flex-col items-center justify-center gap-4 px-2 text-center">
+              <div className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-to-br from-sky-500 to-violet-600 text-white">
+                <Bot className="h-6 w-6" />
+              </div>
+              <div>
+                <p className="font-medium">What should we build?</p>
+                <p className="mt-1 text-xs text-muted">The AI creates and edits files in this project. Each request uses 10 credits.</p>
+              </div>
+              <div className="w-full space-y-2">
+                {SUGGESTIONS.map((s) => (
+                  <button
+                    key={s}
+                    onClick={() => send(s)}
+                    className="w-full rounded-lg border border-line bg-panel-2 px-3 py-2 text-left text-xs text-slate-300 transition hover:border-accent/50"
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div>
-              <p className="font-medium">What should we build?</p>
-              <p className="mt-1 text-xs text-muted">The AI creates and edits files in this project. Each request uses 10 credits.</p>
-            </div>
-            <div className="w-full space-y-2">
-              {SUGGESTIONS.map((s) => (
-                <button
-                  key={s}
-                  onClick={() => send(s)}
-                  className="w-full rounded-lg border border-line bg-panel-2 px-3 py-2 text-left text-xs text-slate-300 transition hover:border-accent/50"
-                >
-                  {s}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+          )}
 
-        {messages.map((m, i) =>
-          m.role === "tool" ? <ToolBadge key={i} toolType={m.toolType} detail={m.detail} /> : <Bubble key={i} message={m} />
-        )}
+          {messages.map((m, i) => {
+            if (m.role === "tool") return <ToolBadge key={i} toolType={m.toolType} detail={m.detail} fileId={m.fileId} onOpen={onOpenFile} />;
+            if (m.role === "changes") return <ChangesCard key={i} files={m.files} onOpen={onOpenFile} />;
+            return <Bubble key={i} message={m} onRetry={m.role === "error" && !loading ? send : undefined} />;
+          })}
 
-        {loading && (
-          <div className="flex items-center gap-2 pl-10 text-xs text-muted">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" /> AI is working…
-          </div>
+          {loading && (
+            <div className="flex items-center gap-2 pl-10 text-xs text-muted">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span className="truncate">{step ?? "Working"}…</span>
+            </div>
+          )}
+        </div>
+
+        {!pinned && messages.length > 0 && (
+          <button
+            onClick={jumpToLatest}
+            title="Jump to the latest message"
+            className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-panel-2 px-3 py-1 text-xs text-slate-200 shadow-lg hover:border-accent/50"
+          >
+            <ArrowDown className="h-3.5 w-3.5" /> Latest
+          </button>
         )}
       </div>
 

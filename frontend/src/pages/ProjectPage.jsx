@@ -18,6 +18,16 @@ import { errorMessage } from "../utils/axios.js";
 import { setCurrentProject } from "../redux/projectSlice.js";
 import { useMediaQuery } from "../hooks/useMediaQuery.js";
 
+/** The node with this id anywhere in the tree, or null. */
+function findNode(nodes = [], id) {
+  for (const node of nodes) {
+    if (node._id === id) return node;
+    const hit = findNode(node.children, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function collectIds(node, out = new Set()) {
   out.add(node._id);
   node.children?.forEach((child) => collectIds(child, out));
@@ -594,6 +604,10 @@ export default function ProjectPage() {
     return out;
   }, [tabs]);
 
+  // For the chat: open a file by id (its badges and changes card), and name a file for its status line.
+  const openFileById = useCallback((id) => openFile({ _id: id }), [openFile]);
+  const fileNameOf = useCallback((id) => findNode(treeRef.current, id)?.name, []);
+
   if (loading || !project) return <FullScreenLoader label="Opening project…" />;
 
   const explorer = (
@@ -632,7 +646,15 @@ export default function ProjectPage() {
     </>
   );
   const preview = <Preview tree={tree} overrides={overrides} />;
-  const chat = <AIChat projectId={projectId} onFilesChanged={handleAiFilesChanged} onNavigate={leave} />;
+  const chat = (
+    <AIChat
+      projectId={projectId}
+      onFilesChanged={handleAiFilesChanged}
+      onNavigate={leave}
+      onOpenFile={openFileById}
+      fileNameOf={fileNameOf}
+    />
+  );
 
   // One element tree for both layouts. Toggles and the breakpoint only change classes,
   // so the chat (and an AI request in flight) and the terminal's shell are never unmounted.
