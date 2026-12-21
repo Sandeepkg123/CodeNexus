@@ -155,7 +155,6 @@ Router mounted at `/`. Public through `/api/auth`, except `/internal/*`.
 | GET | `/api/auth` | `/` | none (smoke test: `"Hello from auth service"`) |
 | POST | `/api/auth/login` | `/login` | none |
 | POST | `/api/auth/logout` | `/logout` | cookie (optional) |
-| GET | `/api/auth/logout` | `/logout` | cookie (optional). Kept until the frontend switches to POST. |
 | POST | — (blocked) | `/internal/credits/deduct` | `x-internal-key` |
 | POST | — (blocked) | `/internal/credits/add` | `x-internal-key` |
 | GET | `/api/auth/health` | `/health` | none |
@@ -181,9 +180,9 @@ Responses
 - `429 { code: "RATE_LIMITED" }` from the gateway (§2.1)
 - `500`
 
-### 3.2 `POST /api/auth/logout` (and `GET`)
+### 3.2 `POST /api/auth/logout`
 
-`DEL session:<id>`, then `SREM userSessions:<userId> <id>`, then `clearCookie`. It is idempotent: it answers `200 { "message": "Logged out" }` even when there is no session. **Change:** `POST` is the preferred form (a `GET` can be triggered by a link or an image on another site). `GET` is kept until the frontend switches.
+`DEL session:<id>`, then `SREM userSessions:<userId> <id>`, then `clearCookie`. It is idempotent: it answers `200 { "message": "Logged out" }` even when there is no session. **Change:** `POST` only. A link or an image on another site can trigger a `GET`; `GET /api/auth/logout` now gets the usual 404.
 
 ### 3.3 `POST /internal/credits/deduct`
 
@@ -581,7 +580,7 @@ new window.Razorpay({
 | `src/utils/axios.js` | axios instance | `baseURL: import.meta.env.VITE_SERVER_URL`, `withCredentials: true` |
 | `src/features/login.js` | `login(token)` | `POST /api/auth/login` |
 | `src/features/me.js` | `getMe()` | `GET /api/me` |
-| `src/features/logout.js` | `logout()` | `GET /api/auth/logout` |
+| `src/features/logout.js` | `logout()` | `POST /api/auth/logout` (**Change:** not `GET`) |
 | `src/features/project.js` | `createProject`, `getAllProjects`, `getStarredProjects`, `getProject`, `toggleStar`, `deleteProject` | §4 |
 | `src/features/file.js` | `createRootFolder`, `createFolder`, `createFile`, `updateFile`, `deleteFile`, `getFile`, `getTree` | §5 |
 | `src/features/payment.js` | `createPayment(planKey)`, `verifyPayment(payload)` | §8 |
