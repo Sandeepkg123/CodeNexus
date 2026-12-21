@@ -18,10 +18,14 @@ export class ServiceError extends Error {
 
 const upstream = () => new ServiceError(502, "A required service is unavailable", "UPSTREAM_ERROR");
 
-/** Resolves when the project exists and belongs to the user; otherwise throws 404 or 502. */
+/**
+ * Resolves when the project exists and belongs to the user; otherwise throws 404 or 502.
+ * Uses the read-only GET /:id/access, so a chat request doesn't bump the project's
+ * updatedAt or clear the dashboard caches the way GET /:id does.
+ */
 export async function assertProjectOwner({ projectId, userId }) {
   try {
-    await axios.get(`${PROJECT_SERVICE_URL}/${projectId}`, {
+    await axios.get(`${PROJECT_SERVICE_URL}/${projectId}/access`, {
       headers: { "x-user-id": String(userId) },
       timeout: 10_000,
     });
