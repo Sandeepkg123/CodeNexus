@@ -103,8 +103,11 @@ function ConflictDiff({ tab, content, onChange }) {
  * sets their text when a tab is reloaded from the server. compare shows the tab's conflict as a diff;
  * the editor stays mounted underneath.
  */
-function CodeEditor({ tab, getContent, onChange, onSave, onMonaco, compare = false }) {
+function CodeEditor({ tab, getContent, onChange, onSave, onMonaco, reveal, compare = false }) {
   const [monacoState, retryMonaco] = useMonacoReady();
+  const editorRef = useRef(null);
+  const revealRef = useRef(reveal);
+  const revealed = useRef(null); // key of the last reveal applied
   const saveRef = useRef(onSave);
   const idRef = useRef(tab?.id);
   const monacoRef = useRef(onMonaco);
@@ -119,6 +122,28 @@ function CodeEditor({ tab, getContent, onChange, onSave, onMonaco, compare = fal
 
   // Stable, so the library doesn't re-subscribe to the model on every render.
   const handleChange = useCallback((value) => idRef.current && changeRef.current(idRef.current, value ?? ""), []);
+
+  // reveal: { id, line?, column?, length?, focus, key }. Applied once the editor shows that file's model:
+  // after the library switched models (its effects run before ours), or in onMount for the first file.
+  const applyReveal = useCallback(() => {
+    const r = revealRef.current;
+    const editor = editorRef.current;
+    const monaco = loadedMonaco();
+    const model = editor?.getModel();
+    if (!r || revealed.current === r.key || !model || !monaco || model.uri.toString() !== monaco.Uri.parse(r.id).toString()) return;
+    revealed.current = r.key;
+    if (r.line) {
+      const line = Math.min(r.line, model.getLineCount());
+      const range = new monaco.Range(line, r.column ?? 1, line, (r.column ?? 1) + (r.length ?? 0));
+      editor.setSelection(range);
+      editor.revealRangeInCenterIfOutsideViewport(range);
+    }
+    if (r.focus) editor.focus();
+  }, []);
+  useEffect(() => {
+    revealRef.current = reveal;
+    applyReveal();
+  }, [reveal, tab?.id, monacoState, applyReveal]);
 
   // Listen on the whole page (capture phase), so Ctrl+S works wherever focus is
   // and never opens the browser's "Save page" dialog.
@@ -170,7 +195,11 @@ function CodeEditor({ tab, getContent, onChange, onSave, onMonaco, compare = fal
           language={tab.language || "plaintext"}
           defaultValue={getContent(tab.id)}
           onChange={handleChange}
-          onMount={(_editor, monaco) => monacoRef.current?.(monaco)}
+          onMount={(editor, monaco) => {
+            editorRef.current = editor;
+            monacoRef.current?.(monaco, editor);
+            applyReveal();
+          }}
           loading={spinner}
           options={OPTIONS}
         />

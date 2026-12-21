@@ -5,6 +5,9 @@ import { ArrowLeft, Bot, Code2, Coins, Columns2, Eye, Files, PanelBottom, PanelL
 import toast from "react-hot-toast";
 
 import FileExplorer from "../components/FileExplorer.jsx";
+import SearchPanel from "../components/SearchPanel.jsx";
+import QuickOpen from "../components/QuickOpen.jsx";
+import ResizeHandle from "../components/ResizeHandle.jsx";
 import EditorTabs from "../components/EditorTabs.jsx";
 import CodeEditor from "../components/CodeEditor.jsx";
 import ConflictBanner from "../components/ConflictBanner.jsx";
@@ -41,6 +44,31 @@ const AUTOSAVE_MS = 1000;
 const PREVIEW_DEBOUNCE_MS = 500;
 const PREVIEW_ON_SAVE_KEY = "codenexus:previewOnSave";
 const EMPTY_PREVIEW = { tree: [], overrides: {} };
+
+const FORMAT_ON_SAVE_KEY = "codenexus:formatOnSave";
+// Languages Monaco can format on its own (its css/html/json/typescript workers).
+const FORMATTABLE = new Set(["html", "css", "scss", "less", "json", "javascript", "typescript"]);
+const FORMAT_TIMEOUT_MS = 2000;
+
+// Desktop panel sizes in px, saved per project. Limits keep the editor usable.
+const LAYOUT_KEY = (projectId) => `codenexus:layout:${projectId}`;
+const DEFAULT_LAYOUT = { explorer: 240, chat: 360, terminal: 256 };
+const layoutLimits = () => ({
+  explorer: [160, Math.max(200, Math.min(480, Math.round(window.innerWidth * 0.4)))],
+  chat: [280, Math.max(320, Math.min(720, Math.round(window.innerWidth * 0.5)))],
+  terminal: [120, Math.max(160, window.innerHeight - 240)],
+});
+
+function readLayout(projectId) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY(projectId)) ?? "{}");
+    const out = { ...DEFAULT_LAYOUT };
+    for (const key of Object.keys(DEFAULT_LAYOUT)) if (Number.isFinite(saved?.[key])) out[key] = saved[key];
+    return out;
+  } catch {
+    return { ...DEFAULT_LAYOUT };
+  }
+}
 
 function readFlag(key, fallback) {
   try {
@@ -256,6 +284,49 @@ export default function ProjectPage() {
   const isDesktop = useMediaQuery("(min-width: 768px)");
 
   const [compareId, setCompareId] = useState(null);
+
+  // Opening a file asks the editor to focus it, and search results also select a range: { id, line?, column?, length?, key }.
+  const [reveal, setReveal] = useState(null);
+  const isDesktopRef = useRef(isDesktop);
+  isDesktopRef.current = isDesktop;
+
+  const [formatOnSave, setFormatOnSave] = useState(() => readFlag(FORMAT_ON_SAVE_KEY, true));
+  const formatOnSaveRef = useRef(formatOnSave);
+  const toggleFormatOnSave = useCallback(() => {
+    const next = !formatOnSaveRef.current;
+    formatOnSaveRef.current = next;
+    writeFlag(FORMAT_ON_SAVE_KEY, next);
+    setFormatOnSave(next);
+  }, []);
+
+  // Explorer or search in the left panel; quick open (Ctrl+P) on top.
+  const [sideView, setSideView] = useState("files");
+  const [searchFocus, setSearchFocus] = useState(0);
+  const [quickOpen, setQuickOpen] = useState(false);
+  // Folders to open in the explorer, for files the AI just created: { ids, key }.
+  const [explorerReveal, setExplorerReveal] = useState(null);
+
+  const [layout, setLayout] = useState(() => readLayout(projectId));
+  const layoutRef = useRef(layout);
+  useEffect(() => {
+    layoutRef.current = readLayout(projectId);
+    setLayout(layoutRef.current);
+  }, [projectId]);
+  const resizePanel = useMemo(() => {
+    const make = (key) => (size) => {
+      if (layoutRef.current[key] === size) return;
+      layoutRef.current = { ...layoutRef.current, [key]: size };
+      setLayout(layoutRef.current);
+    };
+    return { explorer: make("explorer"), chat: make("chat"), terminal: make("terminal") };
+  }, []);
+  const saveLayout = useCallback(() => {
+    try {
+      localStorage.setItem(LAYOUT_KEY(projectId), JSON.stringify(layoutRef.current));
+    } catch {
+      // Storage full or blocked: the sizes last for this visit.
+    }
+  }, [projectId]);
   const togglePanel = useCallback((panel) => {
     if (panel === "explorer") setShowExplorer((v) => !v);
     else if (panel === "terminal") setShowTerminal((v) => !v);
@@ -284,8 +355,10 @@ export default function ProjectPage() {
 
   // Monaco models, keyed by tab id. CodeEditor hands over the monaco instance when the editor mounts.
   const monacoRef = useRef(null);
-  const handleMonaco = useCallback((monaco) => {
+  const editorRef = useRef(null); // the main code editor (one instance, models switch under it)
+  const handleMonaco = useCallback((monaco, editor) => {
     monacoRef.current = monaco;
+    if (editor) editorRef.current = editor;
   }, []);
   const modelRevs = useRef(new Map()); // tab id -> the rev its model was last checked at
   const modelFor = useCallback((id) => {
@@ -419,19 +492,29 @@ export default function ProjectPage() {
     setActiveId(id);
   }, []);
 
+  // Show a tab in the editor and focus it (not on phones, where that would pop up the keyboard).
+  // at: { line, column, length } selects that text, for search results.
+  const focusTab = useCallback(
+    (id, at) => {
+      selectTab(id);
+      setReveal({ id, ...at, focus: isDesktopRef.current, key: Date.now() + Math.random() });
+    },
+    [selectTab]
+  );
+
   const openFile = useCallback(
-    async (node) => {
+    async (node, at) => {
       setMobileTab("code");
-      if (tabsRef.current.some((t) => t.id === node._id)) return selectTab(node._id);
+      if (tabsRef.current.some((t) => t.id === node._id)) return focusTab(node._id, at);
       try {
         const file = await getFile(node._id);
         applyTabs((prev) => (prev.some((t) => t.id === file._id) ? prev : [...prev, toTab(file)]));
-        selectTab(file._id);
+        focusTab(file._id, at);
       } catch (err) {
         toast.error(errorMessage(err, "Could not open the file"));
       }
     },
-    [applyTabs, selectTab]
+    [applyTabs, focusTab]
   );
 
   const removeTab = useCallback(
@@ -554,18 +637,66 @@ export default function ProjectPage() {
   );
   saveTabRef.current = saveTab;
 
-  // Ctrl+S and the Save button: explain why a tab that needs a decision doesn't save.
+  // Format the file with Monaco's formatter, if it is the one in the editor and its language has one.
+  // Never blocks the save: no formatter, an error or a slow worker just means saving as is.
+  const formatDocument = useCallback(async (id) => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    const model = editor?.getModel();
+    if (!monaco || !model || model.uri.toString() !== monaco.Uri.parse(id).toString()) return;
+    if (!FORMATTABLE.has(model.getLanguageId())) return;
+    const action = editor.getAction("editor.action.formatDocument");
+    if (!action) return;
+    try {
+      await Promise.race([action.run(), new Promise((resolve) => setTimeout(resolve, FORMAT_TIMEOUT_MS))]);
+    } catch {
+      // Save unformatted.
+    }
+  }, []);
+
+  // Ctrl+S and the Save button: format (if on), then save. Explain why a tab that needs a decision
+  // doesn't save. Autosave never formats, so the text doesn't jump while you type.
   const manualSave = useCallback(
-    (id) => {
+    async (id) => {
+      const tab = tabsRef.current.find((t) => t.id === id);
+      const blocked = tab?.deleted || tab?.conflict;
+      if (tab && !blocked && formatOnSaveRef.current) await formatDocument(id);
       // An explicit save always updates the preview, which is all that "update on save" waits for.
       if (previewOnSaveRef.current) refreshPreview();
-      const tab = tabsRef.current.find((t) => t.id === id);
       if (tab?.deleted) return toast("This file was deleted. Use \"Save as new file\" to keep your changes.", { id: "save-hint" });
       if (tab?.conflict) return toast("This file changed elsewhere. Choose \"Reload theirs\" or \"Keep mine\".", { id: "save-hint" });
       saveTab(id);
     },
-    [saveTab, refreshPreview]
+    [saveTab, refreshPreview, formatDocument]
   );
+
+  // Ctrl/Cmd+P: quick open. Ctrl/Cmd+Shift+F: search in files. Capture phase, so they work in Monaco
+  // too and the browser's print dialog never opens.
+  const openSearch = useCallback(() => {
+    setSideView("search");
+    setShowExplorer(true);
+    setMobileTab("files");
+    setSearchFocus((k) => k + 1);
+  }, []);
+  const closeSearch = useCallback(() => setSideView("files"), []);
+  const closeQuickOpen = useCallback(() => setQuickOpen(false), []);
+  useEffect(() => {
+    function onKeyDown(e) {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "p" && !e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuickOpen(true);
+      } else if (key === "f" && e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        openSearch();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [openSearch]);
 
   // Closing or reloading the browser tab with unsaved edits asks first. Reads the ref, which
   // changeTab updates synchronously, so even the keystroke just before closing counts.
@@ -664,9 +795,14 @@ export default function ProjectPage() {
         try {
           // Only tabs open before the tree request can be judged by it.
           const before = new Set(tabsRef.current.map((t) => t.id));
+          const known = new Set();
+          treeRef.current.forEach((n) => collectIds(n, known));
           const next = await reloadTree();
           const live = new Set();
           next.forEach((n) => collectIds(n, live));
+          // New in the tree (the AI created them): open their folders in the explorer.
+          const created = [...live].filter((id) => !known.has(id));
+          if (created.length) setExplorerReveal({ ids: created, key: Date.now() });
           applyTabs((prev) => markDeleted(prev, (id) => before.has(id) && !live.has(id)));
 
           const targets = tabsRef.current.filter((t) => !t.deleted && live.has(t.id) && (checkAll || changed.has(t.id)));
@@ -786,23 +922,47 @@ export default function ProjectPage() {
     [activeTab?.id, activeTab?.language, activeTab?.conflict]
   );
   const getTabContent = useCallback((id) => tabsRef.current.find((t) => t.id === id)?.content ?? "", []);
+  // Search in files sees unsaved text too.
+  const getSearchText = useCallback((id, saved) => tabsRef.current.find((t) => t.id === id && !t.deleted)?.content ?? saved, []);
+  const openSearchResult = useCallback((id, at) => openFile({ _id: id }, at), [openFile]);
+  const quickOpenFile = useCallback((id) => openFile({ _id: id }), [openFile]);
 
   if (loading || !project) return <FullScreenLoader label="Opening project…" />;
 
+  // Files and search share the left panel; both stay mounted (search keeps its query and results).
   const explorer = (
-    <FileExplorer
-      tree={tree}
-      activeFileId={activeId}
-      onOpenFile={openFile}
-      onCreate={handleCreate}
-      onRename={handleRename}
-      onDelete={handleDelete}
-      onRefresh={refreshTree}
-    />
+    <>
+      <div className={sideView === "files" ? "h-full" : "hidden"}>
+        <FileExplorer
+          tree={tree}
+          activeFileId={activeId}
+          reveal={explorerReveal}
+          onOpenFile={openFile}
+          onCreate={handleCreate}
+          onRename={handleRename}
+          onDelete={handleDelete}
+          onRefresh={refreshTree}
+          onSearch={openSearch}
+        />
+      </div>
+      <div className={sideView === "search" ? "h-full" : "hidden"}>
+        <SearchPanel tree={tree} getText={getSearchText} onOpenAt={openSearchResult} onClose={closeSearch} focusKey={searchFocus} />
+      </div>
+    </>
   );
   const editor = (
     <>
-      {tabs.length > 0 && <EditorTabs tabs={tabSummaries} activeId={activeId} onSelect={selectTab} onClose={closeTab} onSave={manualSave} />}
+      {tabs.length > 0 && (
+        <EditorTabs
+          tabs={tabSummaries}
+          activeId={activeId}
+          onSelect={focusTab}
+          onClose={closeTab}
+          onSave={manualSave}
+          formatOnSave={formatOnSave}
+          onToggleFormat={toggleFormatOnSave}
+        />
+      )}
       <ConflictBanner tab={activeSummary} comparing={compareId === activeId} {...bannerActions} />
       <div className="min-h-0 flex-1">
         <CodeEditor
@@ -811,6 +971,7 @@ export default function ProjectPage() {
           onChange={changeTab}
           onSave={manualSave}
           onMonaco={handleMonaco}
+          reveal={reveal}
           compare={compareId === activeId && Boolean(editorTab?.conflict)}
         />
       </div>
@@ -832,13 +993,14 @@ export default function ProjectPage() {
   // One element tree for both layouts. Toggles and the breakpoint only change classes,
   // so the chat (and an AI request in flight) and the terminal's shell are never unmounted.
   const mobilePanel = (key) => (mobileTab === key ? "absolute inset-0 flex flex-col" : "hidden");
+  // Desktop panel sizes are dynamic (drag handles), so they are inline styles; mobile has none.
   const panelClass = isDesktop
     ? {
-        explorer: showExplorer ? "w-60 shrink-0 border-r border-line" : "hidden",
+        explorer: showExplorer ? "relative shrink-0 border-r border-line" : "hidden",
         editor: viewMode !== "preview" ? "flex min-w-0 flex-1 flex-col" : "hidden",
         preview: viewMode !== "code" ? `min-w-0 flex-1 ${viewMode === "split" ? "border-l border-line" : ""}` : "hidden",
-        terminal: showTerminal ? "h-64 shrink-0 border-t border-line" : "hidden",
-        chat: showChat ? "w-[360px] shrink-0 border-l border-line" : "hidden",
+        terminal: showTerminal ? "relative shrink-0 border-t border-line" : "hidden",
+        chat: showChat ? "relative shrink-0 border-l border-line" : "hidden",
       }
     : {
         explorer: mobilePanel("files"),
@@ -849,6 +1011,20 @@ export default function ProjectPage() {
         chat: mobilePanel("ai"),
       };
   const previewVisible = isDesktop ? viewMode !== "code" : mobileTab === "preview";
+  const limits = layoutLimits();
+  const size = (key) => Math.min(limits[key][1], Math.max(limits[key][0], layout[key]));
+  const handle = (key, props) =>
+    isDesktop && (
+      <ResizeHandle
+        value={size(key)}
+        min={limits[key][0]}
+        max={limits[key][1]}
+        defaultValue={DEFAULT_LAYOUT[key]}
+        onChange={resizePanel[key]}
+        onCommit={saveLayout}
+        {...props}
+      />
+    );
 
   return (
     <div className="flex h-full flex-col">
@@ -865,20 +1041,29 @@ export default function ProjectPage() {
       />
 
       <div className={isDesktop ? "flex min-h-0 flex-1" : "relative min-h-0 flex-1"}>
-        <aside className={panelClass.explorer}>{explorer}</aside>
+        <aside className={panelClass.explorer} style={isDesktop ? { width: size("explorer") } : undefined}>
+          {explorer}
+          {handle("explorer", { axis: "x", sign: 1, label: "Resize explorer", className: "-right-1" })}
+        </aside>
 
         <div className={isDesktop ? "flex min-w-0 flex-1 flex-col" : "contents"}>
           <div className={isDesktop ? "flex min-h-0 flex-1" : "contents"}>
             <div className={`bg-canvas ${panelClass.editor}`}>{editor}</div>
             <div className={panelClass.preview}>{previewVisible && preview}</div>
           </div>
-          <div className={panelClass.terminal}>
+          <div className={panelClass.terminal} style={isDesktop ? { height: size("terminal") } : undefined}>
             <BottomPanel syncKey={filesVersion} />
+            {handle("terminal", { axis: "y", sign: -1, label: "Resize terminal", className: "-top-1" })}
           </div>
         </div>
 
-        <aside className={panelClass.chat}>{chat}</aside>
+        <aside className={panelClass.chat} style={isDesktop ? { width: size("chat") } : undefined}>
+          {chat}
+          {handle("chat", { axis: "x", sign: -1, label: "Resize AI chat", className: "-left-1" })}
+        </aside>
       </div>
+
+      {quickOpen && <QuickOpen tree={tree} onPick={quickOpenFile} onClose={closeQuickOpen} />}
 
       {!isDesktop && <MobileNav active={mobileTab} onSelect={setMobileTab} />}
     </div>

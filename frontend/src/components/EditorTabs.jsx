@@ -1,13 +1,13 @@
 import { memo } from "react";
-import { Loader2, Save, TriangleAlert, X } from "lucide-react";
+import { Loader2, Save, TriangleAlert, WandSparkles, X } from "lucide-react";
 import { fileIcon } from "../utils/fileIcons.js";
 
 /**
- * Open-file tabs plus the Save button.
+ * Open-file tabs, the format-on-save toggle and the Save button.
  * tab: a summary, { id, name, dirty, saving, conflict, deleted } (booleans), never the text: typing re-renders
  * the tab bar only when a dirty flag flips.
  */
-function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }) {
+function EditorTabs({ tabs, activeId, onSelect, onClose, onSave, formatOnSave, onToggleFormat }) {
   const active = tabs.find((t) => t.id === activeId);
   const dirty = Boolean(active?.dirty);
   const blocked = Boolean(active?.conflict || active?.deleted);
@@ -46,6 +46,21 @@ function EditorTabs({ tabs, activeId, onSelect, onClose, onSave }) {
           );
         })}
       </div>
+      {onToggleFormat && (
+        <button
+          onClick={onToggleFormat}
+          aria-pressed={formatOnSave}
+          title={
+            formatOnSave
+              ? "Format on save is on: Ctrl+S formats HTML, CSS, JSON, JavaScript and TypeScript first (autosave doesn't). Click to turn off."
+              : "Format on save is off. Click to format the file on Ctrl+S."
+          }
+          className={`flex shrink-0 items-center border-l border-line px-2.5 transition hover:text-white ${formatOnSave ? "text-accent" : "text-muted"}`}
+        >
+          <WandSparkles className="h-4 w-4" />
+          <span className="sr-only">Format on save</span>
+        </button>
+      )}
       <button
         onClick={() => active && onSave(active.id)}
         disabled={!dirty || active?.saving || blocked}
