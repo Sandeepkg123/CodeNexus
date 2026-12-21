@@ -4,6 +4,7 @@ import {
   createProject,
   deleteProject,
   getProject,
+  getProjectAccess,
   getProjects,
   getStarredProjects,
   toggleStar,
@@ -17,6 +18,7 @@ router.get("/starred", getStarredProjects);
 
 router.post("/", createProject);
 router.get("/", getProjects);
+router.get("/:id/access", getProjectAccess); // read-only ownership check
 router.get("/:id", getProject);
 router.patch("/:id", toggleStar);
 router.delete("/:id", deleteProject);

@@ -28,7 +28,43 @@ export async function createProject(req, res, next) {
 
     const project = await Project.create({ owner, name, description });
     await invalidateLists(owner);
+    await createRootFolder({ owner, projectId: String(project._id), name });
     return res.status(201).json(project);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Ask the file service for the project's root folder. Best effort: if it
+ * fails, the project still exists and the file service creates the root on
+ * the first create-file or create-folder (it self-heals a missing root).
+ */
+async function createRootFolder({ owner, projectId, name }) {
+  try {
+    await axios.post(
+      `${FILE_SERVICE_URL}/create-root-folder`,
+      { projectId, name },
+      { headers: { "x-user-id": owner }, timeout: 10_000 }
+    );
+  } catch (err) {
+    const detail = err.response?.data?.message || err.message;
+    console.error(`[project] failed to create the root folder of project ${projectId}: ${detail}`);
+  }
+}
+
+// GET /:id/access  -> { _id, name }. A read-only ownership check for other
+// services (file, terminal, ai). Unlike GET /:id it writes nothing, so it
+// doesn't touch updatedAt or the list caches.
+export async function getProjectAccess(req, res, next) {
+  try {
+    const owner = requireUserId(req);
+    const { id } = req.params;
+    if (!isValidId(id)) throw notFound();
+
+    const project = await Project.findOne({ _id: id, owner }, { name: 1 }).lean();
+    if (!project) throw notFound();
+    return res.json({ _id: project._id, name: project.name });
   } catch (err) {
     next(err);
   }
