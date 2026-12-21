@@ -10,6 +10,11 @@
 //
 // Syncs of one workspace run one at a time, even from different sockets (two
 // tabs on one project), so two syncs never write or delete in the same folder at once.
+//
+// Cleanup (sweepWorkspaces, at startup and every hour): a workspace no shell
+// uses and not synced or used for WORKSPACE_TTL_HOURS is deleted with its
+// manifest. Its files are only a copy of the database, so the next terminal
+// rebuilds them; only shell-made files (node_modules, builds) are lost.
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -173,4 +178,185 @@ async function syncNow({ projectId, userId, root }) {
 
   await writeManifest(manifest, [...current]);
   return { root, fileCount: current.size };
+}
+
+// --- Cleanup of unused workspaces ---------------------------------------------
+
+const HEX24 = /^[a-f\d]{24}$/i;
+
+/** Hours from WORKSPACE_TTL_HOURS (default 24), in ms. */
+export function workspaceTtlMs(raw = process.env.WORKSPACE_TTL_HOURS) {
+  const hours = Number(raw);
+  return (Number.isFinite(hours) && hours > 0 ? hours : 24) * 60 * 60_000;
+}
+
+/** Last use of a workspace: the newest mtime of its folder and its manifest (rewritten by every sync). */
+async function lastUsed(dir, manifest) {
+  const stat = await fs.lstat(dir).catch(() => null);
+  if (!stat?.isDirectory()) return null; // gone, or a symlink: never touched
+  const manifestStat = await fs.lstat(manifest).catch(() => null);
+  return Math.max(stat.mtimeMs, manifestStat?.isFile() ? manifestStat.mtimeMs : 0);
+}
+
+/** Record that a shell stopped using this workspace, so the TTL counts from now. Best effort. */
+export async function markWorkspaceUsed({ userId, projectId }) {
+  try {
+    const now = new Date();
+    await fs.utimes(manifestPath(userId, projectId), now, now);
+  } catch {
+    // No manifest yet (the sync failed), or bad ids: nothing to mark.
+  }
+}
+
+/**
+ * Delete dir (and manifest) when it is stale and unused. Runs in the
+ * workspace's sync queue and re-checks there, so it never races a sync: a sync
+ * queued behind it simply rebuilds the folder.
+ */
+function removeIfStale({ dir, manifest, inUse, maxAgeMs }) {
+  return serialized(dir, async () => {
+    if (inUse()) return false;
+    const last = await lastUsed(dir, manifest);
+    if (last === null || Date.now() - last < maxAgeMs) return false;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(manifest, { force: true });
+    return true;
+  });
+}
+
+async function readDirents(dir) {
+  return fs.readdir(dir, { withFileTypes: true }).catch((err) => {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  });
+}
+
+/** Remove dir only if it is empty (rmdir refuses otherwise). */
+const removeIfEmpty = (dir) => fs.rmdir(dir).then(() => true, () => false);
+
+/**
+ * Directly under WORKSPACE_ROOT, a 24-hex folder is either a user folder (new
+ * layout: it holds only 24-hex project folders) or a legacy project workspace
+ * from the old flat layout (it holds project files and no 24-hex folder).
+ * Anything mixed is left alone.
+ */
+function classify(children) {
+  if (!children.length) return "empty";
+  const projectDirs = children.filter((c) => c.isDirectory() && HEX24.test(c.name)).length;
+  if (projectDirs === children.length) return "user";
+  if (projectDirs === 0) return "legacy";
+  return "unsure";
+}
+
+/**
+ * Delete workspaces that no shell uses and that weren't used for maxAgeMs:
+ *   WORKSPACE_ROOT/<userId>/<projectId>/ with .manifests/<userId>/<projectId>.json
+ *   legacy WORKSPACE_ROOT/<projectId>/ with .manifests/<projectId>.json
+ * plus manifests whose workspace is gone, and empty user folders.
+ * inUse(userId, projectId) and userActive(userId) report live and starting shells.
+ * Symlinks are never followed or deleted. Returns counters.
+ */
+export async function sweepWorkspaces({ inUse, userActive, maxAgeMs = workspaceTtlMs() }) {
+  const stats = { removed: 0, legacy: 0, manifests: 0, skipped: 0 };
+
+  for (const top of await readDirents(WORKSPACE_ROOT)) {
+    if (!top.isDirectory() || !HEX24.test(top.name)) continue; // .manifests, files, symlinks
+    const topDir = path.join(WORKSPACE_ROOT, top.name);
+    const children = await readDirents(topDir);
+    const kind = classify(children);
+
+    if (kind === "user") {
+      const userId = top.name;
+      for (const child of children) {
+        const projectId = child.name;
+        const removed = await removeIfStale({
+          dir: path.join(topDir, projectId),
+          manifest: manifestPath(userId, projectId),
+          inUse: () => inUse(userId, projectId),
+          maxAgeMs,
+        });
+        if (removed) stats.removed++;
+      }
+      if (!userActive(userId)) await removeIfEmpty(topDir);
+    } else if (kind === "legacy") {
+      const removed = await removeIfStale({
+        dir: topDir,
+        manifest: path.join(MANIFEST_DIR, `${top.name}.json`),
+        inUse: () => userActive(top.name), // never used by a shell now; only guard a same-named user folder
+        maxAgeMs,
+      });
+      if (removed) stats.legacy++;
+    } else if (kind === "empty") {
+      if (!userActive(top.name)) await removeIfEmpty(topDir);
+    } else {
+      stats.skipped++;
+    }
+  }
+
+  // Manifests whose workspace no longer exists.
+  for (const entry of await readDirents(MANIFEST_DIR)) {
+    if (entry.isFile() && entry.name.endsWith(".json") && HEX24.test(entry.name.slice(0, -5))) {
+      const id = entry.name.slice(0, -5);
+      if (await removeOrphanManifest(path.join(WORKSPACE_ROOT, id), path.join(MANIFEST_DIR, entry.name), maxAgeMs)) {
+        stats.manifests++;
+      }
+    } else if (entry.isDirectory() && HEX24.test(entry.name)) {
+      const userId = entry.name;
+      const userManifests = path.join(MANIFEST_DIR, userId);
+      for (const file of await readDirents(userManifests)) {
+        if (!file.isFile() || !file.name.endsWith(".json")) continue;
+        const projectId = file.name.slice(0, -5);
+        if (!HEX24.test(projectId) || inUse(userId, projectId)) continue;
+        const dir = path.join(WORKSPACE_ROOT, userId, projectId);
+        if (await removeOrphanManifest(dir, path.join(userManifests, file.name), maxAgeMs)) stats.manifests++;
+      }
+      if (!userActive(userId)) await removeIfEmpty(userManifests);
+    }
+  }
+  return stats;
+}
+
+/** Delete a stale manifest whose workspace folder is gone (in that workspace's sync queue). */
+function removeOrphanManifest(dir, manifest, maxAgeMs) {
+  return serialized(dir, async () => {
+    if (await fs.lstat(dir).catch(() => null)) return false; // the workspace exists (or something else does)
+    const stat = await fs.lstat(manifest).catch(() => null);
+    if (!stat?.isFile() || Date.now() - stat.mtimeMs < maxAgeMs) return false;
+    await fs.rm(manifest, { force: true });
+    return true;
+  });
+}
+
+/**
+ * Sweep now, then every intervalMs. Sweeps never overlap and the timer
+ * doesn't keep the process alive. Returns stop(), which resolves once a sweep
+ * in progress has finished.
+ */
+export function startWorkspaceSweep({ inUse, userActive, maxAgeMs = workspaceTtlMs(), intervalMs = 60 * 60_000 }) {
+  let current = null;
+  let stopped = false;
+  const tick = () => {
+    if (current || stopped) return current;
+    current = sweepWorkspaces({ inUse, userActive, maxAgeMs })
+      .then((stats) => {
+        if (stats.removed || stats.legacy || stats.manifests) {
+          console.log(
+            `[terminal] workspace sweep: removed ${stats.removed} workspace(s), ${stats.legacy} legacy folder(s), ${stats.manifests} orphan manifest(s)`
+          );
+        }
+      })
+      .catch((err) => console.error(`[terminal] workspace sweep failed: ${err.message}`))
+      .finally(() => {
+        current = null;
+      });
+    return current;
+  };
+  tick();
+  const timer = setInterval(tick, intervalMs);
+  timer.unref();
+  return async function stop() {
+    stopped = true;
+    clearInterval(timer);
+    await current;
+  };
 }

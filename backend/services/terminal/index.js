@@ -6,9 +6,17 @@ import { Server } from "socket.io";
 import pty from "node-pty";
 
 import { health, isValidId, listenHost } from "../../shared/http.js";
+import { createMemoryLimiter, limitFromEnv } from "../../shared/rateLimit.js";
+import { gracefulShutdown } from "../../shared/shutdown.js";
 import { assertProjectAccess } from "./lib/access.js";
 import { shellCommand, shellEnv } from "./lib/shell.js";
-import { WORKSPACE_ROOT, WorkspaceError, syncProject } from "./lib/workspace.js";
+import {
+  WORKSPACE_ROOT,
+  WorkspaceError,
+  markWorkspaceUsed,
+  startWorkspaceSweep,
+  syncProject,
+} from "./lib/workspace.js";
 
 const PORT = Number(process.env.PORT) || 8005;
 const FRONTEND_URLS = (process.env.FRONTEND_URL || "http://localhost:5173")
@@ -20,6 +28,11 @@ const IDLE_TIMEOUT_MS = (Number(process.env.TERMINAL_IDLE_MINUTES) || 30) * 60_0
 const MAX_INPUT_CHUNK = 64 * 1024;
 const IDLE_SWEEP_MS = Math.max(1_000, Math.min(60_000, IDLE_TIMEOUT_MS));
 const SHELL = shellCommand();
+// terminal:init starts an ownership check, a full project sync and a shell, so
+// it is rate limited per user. In memory, not Redis: this service deliberately
+// has no Redis access (a user's shell can read the service's environment, and
+// Redis holds every session), and its shells live in this process anyway.
+const initLimit = createMemoryLimiter({ limit: limitFromEnv("RATE_LIMIT_TERMINAL_INIT", 10), windowSeconds: 60 });
 
 const RED = (text) => `\r\n\x1b[31m${text}\x1b[0m\r\n`;
 const YELLOW = (text) => `\r\n\x1b[33m${text}\x1b[0m\r\n`;
@@ -49,6 +62,7 @@ function killSession(socketId) {
   const session = sessions.get(socketId);
   if (!session) return;
   sessions.delete(socketId);
+  markWorkspaceUsed(session); // the unused-workspace TTL counts from now
   try {
     session.pty.kill();
   } catch {
@@ -106,6 +120,10 @@ io.on("connection", (socket) => {
   async function startTerminal(payload) {
     const projectId = payload?.projectId;
     if (!isValidId(projectId)) return send(socket, RED("A valid projectId is required"));
+    const limited = initLimit(userId);
+    if (!limited.allowed) {
+      return send(socket, RED(`Too many terminal starts. Wait ${limited.retryAfterSeconds} s, then reopen the terminal.`));
+    }
     if (terminalsOf(userId, socket.id) >= MAX_TERMINALS_PER_USER) return send(socket, limitMessage());
 
     killSession(socket.id);
@@ -139,6 +157,7 @@ io.on("connection", (socket) => {
         // Not current: it was killed on purpose (re-init, idle, disconnect), which reports itself.
         if (sessions.get(socket.id) !== session) return;
         sessions.delete(socket.id);
+        markWorkspaceUsed(session);
         send(socket, YELLOW(`Shell exited with code ${exitCode}`));
         if (socket.connected) socket.emit("terminal:exit", { exitCode, reason: "exited" });
       });
@@ -211,6 +230,23 @@ io.on("connection", (socket) => {
   });
 });
 
+/** True while a shell runs, or an init is starting, for this workspace (or, without projectId, for this user). */
+function workspaceInUse(userId, projectId) {
+  for (const map of [sessions, starting]) {
+    for (const s of map.values()) {
+      if (s.userId === userId && (projectId === undefined || s.projectId === projectId)) return true;
+    }
+  }
+  return false;
+}
+
+// Delete workspaces no shell has used for WORKSPACE_TTL_HOURS (default 24),
+// at startup and every hour (lib/workspace.js).
+const stopWorkspaceSweep = startWorkspaceSweep({
+  inUse: (userId, projectId) => workspaceInUse(userId, projectId),
+  userActive: (userId) => workspaceInUse(userId),
+});
+
 // Close shells with no input and no output for a while.
 const idleSweep = setInterval(() => {
   const now = Date.now();
@@ -226,13 +262,22 @@ const idleSweep = setInterval(() => {
 }, IDLE_SWEEP_MS);
 idleSweep.unref();
 
-function shutdown() {
-  for (const socketId of [...sessions.keys()]) killSession(socketId);
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3_000).unref();
-}
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+// Shutdown: kill every shell first, then close Socket.IO (it disconnects the
+// clients, which reconnect and start a fresh session on the next instance).
+gracefulShutdown({
+  name: "terminal",
+  server,
+  hooks: [
+    async () => {
+      clearInterval(idleSweep);
+      starting.clear();
+      for (const socketId of [...sessions.keys()]) killSession(socketId);
+      const sweepDone = stopWorkspaceSweep(); // no new sweep; one in progress may finish
+      await io.close();
+      await sweepDone;
+    },
+  ],
+});
 
 server.listen(PORT, listenHost(), () => {
   console.log(`[terminal] listening on :${PORT} (shell=${SHELL}, workspaces=${WORKSPACE_ROOT})`);
