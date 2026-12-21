@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { useDispatch } from "react-redux";
+import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
-import { ArrowDown, Bot, CircleAlert, FileCheck2, Loader2, RotateCcw, Send, Sparkles, Square, User } from "lucide-react";
+import { ArrowDown, Bot, CircleAlert, Coins, FileCheck2, Loader2, RotateCcw, Send, Sparkles, Square, User } from "lucide-react";
 
 import ToolBadge, { TOOL_META } from "./ToolBadge.jsx";
 import Markdown from "./Markdown.jsx";
@@ -12,6 +12,9 @@ import { useAuth } from "../hooks/useAuth.js";
 
 // The server keeps only the last 6 user/assistant messages (api-design §6.1); don't send more.
 const MAX_HISTORY_MESSAGES = 6;
+
+// Credits one request costs (PRD default D5). Below this, the chat offers "Get credits" instead of Send.
+const REQUEST_COST = 10;
 
 const STREAM_LOST = "Connection lost before the AI finished. Your files may have changed.";
 
@@ -125,14 +128,20 @@ const ChangesCard = memo(function ChangesCard({ files, onOpen }) {
  * onFilesChanged(null) means "something may have changed": reload the tree and re-check every open tab.
  * onNavigate(path), when given, replaces navigate() so the IDE can warn about unsaved changes first.
  * onOpenFile(fileId) opens a file in the editor; fileNameOf(fileId) names a file for the status line.
+ * description (the project's) pre-fills the empty chat's input, for the user to edit and send.
  */
-function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf }) {
+function AIChat({ projectId, description, onFilesChanged, onNavigate, onOpenFile, fileNameOf }) {
   const dispatch = useDispatch();
   const routerNavigate = useNavigate();
   const navigate = onNavigate ?? routerNavigate;
   const { refreshUser } = useAuth();
+  const credits = useSelector((state) => state.user.userData?.credits);
+  // Unknown (not loaded) counts as enough: the server has the last word (402 INSUFFICIENT_CREDITS).
+  const outOfCredits = Number.isFinite(credits) && credits < REQUEST_COST;
   const [messages, setMessages] = useState([]);
-  const [input, setInput] = useState("");
+  // The chat starts empty, so the project's description is a ready-made first request. Never sent by itself,
+  // and left out without enough credits, so the placeholder can say why sending is off.
+  const [input, setInput] = useState(() => (outOfCredits ? "" : (description?.trim() ?? "")));
   const [loading, setLoading] = useState(false);
   const [step, setStep] = useState(null); // status line while loading
   const [pinned, setPinned] = useState(true); // follow new output
@@ -197,7 +206,7 @@ function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf 
 
   async function send(text) {
     const message = (text ?? input).trim();
-    if (!message || loading) return;
+    if (!message || loading || outOfCredits) return;
 
     // History sent to the server: plain user/assistant turns, before this message.
     const history = messages
@@ -358,14 +367,18 @@ function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf 
               </div>
               <div>
                 <p className="font-medium">What should we build?</p>
-                <p className="mt-1 text-xs text-muted">The AI creates and edits files in this project. Each request uses 10 credits.</p>
+                <p className="mt-1 text-xs text-muted">
+                  The AI creates and edits files in this project. Each request uses {REQUEST_COST} credits.
+                </p>
               </div>
-              <div className="w-full space-y-2">
+              <div className="flex flex-wrap justify-center gap-1.5">
                 {SUGGESTIONS.map((s) => (
                   <button
                     key={s}
                     onClick={() => send(s)}
-                    className="w-full rounded-lg border border-line bg-panel-2 px-3 py-2 text-left text-xs text-slate-300 transition hover:border-accent/50"
+                    disabled={outOfCredits}
+                    title={outOfCredits ? "Not enough credits" : "Send this request"}
+                    className="rounded-full border border-line bg-panel-2 px-2.5 py-1 text-[11px] text-slate-300 transition enabled:hover:border-accent/50 enabled:hover:text-white disabled:opacity-40"
                   >
                     {s}
                   </button>
@@ -377,7 +390,7 @@ function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf 
           {messages.map((m, i) => {
             if (m.role === "tool") return <ToolBadge key={i} toolType={m.toolType} detail={m.detail} fileId={m.fileId} onOpen={onOpenFile} />;
             if (m.role === "changes") return <ChangesCard key={i} files={m.files} onOpen={onOpenFile} />;
-            return <Bubble key={i} message={m} onRetry={m.role === "error" && !loading ? send : undefined} />;
+            return <Bubble key={i} message={m} onRetry={m.role === "error" && !loading && !outOfCredits ? send : undefined} />;
           })}
 
           {loading && (
@@ -418,7 +431,11 @@ function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf 
             }}
             rows={2}
             maxLength={4000}
-            placeholder="Ask the AI to build or change something…"
+            placeholder={
+              outOfCredits
+                ? `Not enough credits: a request costs ${REQUEST_COST}, you have ${credits}.`
+                : "Ask the AI to build or change something…"
+            }
             className="max-h-40 flex-1 resize-none bg-transparent px-1 text-sm outline-none placeholder:text-muted"
           />
           {loading ? (
@@ -429,6 +446,15 @@ function AIChat({ projectId, onFilesChanged, onNavigate, onOpenFile, fileNameOf 
               className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-panel-2 text-slate-200 hover:text-red-400"
             >
               <Square className="h-4 w-4" />
+            </button>
+          ) : outOfCredits ? (
+            <button
+              type="button"
+              onClick={() => navigate("/plan")}
+              title={`You need ${REQUEST_COST} credits per request`}
+              className="bg-brand flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-white"
+            >
+              <Coins className="h-4 w-4" /> Get credits
             </button>
           ) : (
             <button

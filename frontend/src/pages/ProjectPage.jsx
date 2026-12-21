@@ -983,6 +983,7 @@ export default function ProjectPage() {
   const chat = (
     <AIChat
       projectId={projectId}
+      description={project.description}
       onFilesChanged={handleAiFilesChanged}
       onNavigate={leave}
       onOpenFile={openFileById}
