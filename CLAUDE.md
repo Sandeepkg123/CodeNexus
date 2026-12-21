@@ -35,7 +35,7 @@ If code and the API or DB doc disagree, fix one of them in the same change. Don'
 | redis | 6379 | docker compose | Sessions and caches |
 | MongoDB | — | Atlas | One DB per service: `auth`, `project`, `file`, `payment` |
 
-Shared code lives in `backend/shared/` (`redis.js`, `db.js`, `internal.js`). Dockerfiles build from the `backend/` context.
+Shared code lives in `backend/shared/` (`redis.js`, `db.js`, `internal.js`, `http.js`, `shutdown.js`, `rateLimit.js`). Dockerfiles build from the `backend/` context.
 
 ## Commands
 
@@ -70,7 +70,7 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
   - Errors are `{ message, code? }`. Codes are in api-design §11.
   - Lists return `[]`, never `null`.
 - **Internal routes:**
-  - Privileged routes live under `/internal/*` and need `x-internal-key` (middleware `requireInternalKey`).
+  - Privileged routes live under `/internal/*` and need `x-internal-key` (middleware `requireInternalKey`). `INTERNAL_API_KEY` is checked by auth and project, and sent by ai, payment and file (project `touch`). Never give it to the terminal.
   - The gateway answers 404 for any `/internal` path.
   - Service-to-service calls go straight to the service URL env vars, never through the gateway.
 - **Credits:**
@@ -95,6 +95,8 @@ Each service reads its own `.env` (copy from `.env.example`). Running **without 
   - Every service has a committed `.env.example`. Real `.env` files are never committed.
 - **Frontend API calls:** use the axios instance in `src/utils/axios.js` (`withCredentials: true`). SSE is the only exception.
 - **Dependencies:** shared ones (express, mongoose, ioredis, axios, dotenv…) live only in `backend/package.json`. Never add mongoose to a single service: a second copy breaks the models.
+- **Shutdown:** every service's `index.js` calls `gracefulShutdown()` (`shared/shutdown.js`): drain up to 8 s, exit by 9.5 s. Compose sets `init: true`. Put new timers and sockets in its hooks.
+- **Rate limits:** in the gateway (`middleware/rateLimit.js`, Redis, fail open), keyed by the session's user id or the client IP, answering 429 `RATE_LIMITED`. The terminal limits `terminal:init` in memory.
 - **Binding:** services call `listenHost()` (`shared/http.js`): `127.0.0.1` in development, `0.0.0.0` in production, `HOST` overrides. Containers set `HOST=0.0.0.0`.
 - **IDE panels** (`pages/ProjectPage.jsx`): hide panels with CSS, never unmount them. Unmounting the chat aborts a paid AI request, and unmounting the terminal kills the shell.
 

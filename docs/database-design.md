@@ -169,13 +169,15 @@ projectSchema.index({ owner: 1, starred: 1, updatedAt: -1 });
 ```
 
 - The dashboard lists projects by `updatedAt` and shows it as "time ago" with `date-fns` `formatDistanceToNow`.
+- **`updatedAt` means "last changed" (Change):** creating a project sets it, and so does a change to its files: the file service calls the project service's `/internal/projects/:id/touch` after a create, save or delete, at most once per 30 s per project. Opening a project (`lastOpenedAt`) and starring it are written with `timestamps: false`, so neither moves it in the list. The star toggle is a single update pipeline (`$not: ["$starred"]`), so concurrent toggles never lose one.
 - Project names do not have to be unique. Two projects can both be called "Todo".
 - Project names follow the file name rules (no `/` or `\`, not `.` or `..`), because the root folder takes the project name.
 - **Delete (P1, Change):**
-  1. Hard-delete the project.
-  2. Ask the file service to soft-delete every file with that `projectId`.
+  1. Ask the file service to soft-delete every file with that `projectId`. If that fails, stop with `502` and keep the project, so the user can retry.
+  2. Hard-delete the project.
+  3. Ask the file service again (best effort), for a file created between 1 and 2 (e.g. by a running AI request).
 
-  Without the cascade, the files would be orphaned.
+  Without the cascade, the files would be orphaned. Deleting the project first (our earlier order) left them live forever whenever step 2's call failed. Soft-deleted files can be purged after `FILE_PURGE_DAYS` once the purge is enabled (§2.4).
 
 ### 2.4 `File` (file DB → `files`)
 
@@ -193,6 +195,7 @@ const fileSchema = new mongoose.Schema({
   content:   { type: String, default: "" },
   size:      { type: Number, default: 0 },           // bytes, Buffer.byteLength(content)
   isDeleted: { type: Boolean, default: false },
+  deletedAt: { type: Date },                          // Change: set with isDeleted; unset on live nodes
   isRoot:    { type: Boolean },                       // true only on the root folder; unset elsewhere (no default)
 }, { timestamps: true });
 
@@ -206,7 +209,14 @@ fileSchema.index(                                                         // Cha
   { owner: 1, projectId: 1 },
   { unique: true, partialFilterExpression: { isRoot: true, isDeleted: false } }
 );
+// Change: purge (NOT enabled yet). Would be created at startup by services/file/lib/purge.js, not in the schema:
+db.files.createIndex(
+  { deletedAt: 1 },
+  { name: "deletedAt_ttl", expireAfterSeconds: FILE_PURGE_DAYS * 86400, partialFilterExpression: { isDeleted: true } }
+);
 ```
+
+**Purge (Change, not enabled yet).** `services/file/lib/purge.js` implements it, but the file service doesn't call it at startup yet: turning it on permanently deletes data, so it waits for an explicit decision. Once enabled: a soft delete sets `deletedAt: now` with `isDeleted: true`, and the TTL index makes MongoDB remove the document `FILE_PURGE_DAYS` (default 30, at least 1) after that; the TTL monitor runs about once a minute. The index is partial on `isDeleted: true`, so a live node is never purged whatever its `deletedAt`. It is created at startup instead of in the schema because its `expireAfterSeconds` comes from the environment: `createIndex` with a changed value fails with `IndexOptionsConflict` and would stop the service, so a changed value is applied with `collMod`. At startup, nodes soft-deleted before `deletedAt` existed get `deletedAt: now` (`timestamps: false`), so nothing is purged sooner than `FILE_PURGE_DAYS` after the upgrade. Nothing restores a soft-deleted node, so the purge loses nothing the app can show.
 
 `owner` leads the unique index so the uniqueness is scoped to the owner: a request from another user, which the ownership rule already turns into a 404, can never hold or block a name inside a project it doesn't own.
 
@@ -219,7 +229,7 @@ Invariants
    - **Backfill:** at startup the file service marks roots from before `isRoot` existed (`parentId: null`, `type: "folder"`, `isRoot` unset), oldest first, without touching `updatedAt`. If a project has two live roots, the index rejects the second, which gets `isRoot: false`. Root lookups prefer `isRoot: true` and fall back to the oldest unmarked root, so they work before the backfill too.
 2. **Folders don't hold content.** For a folder, `content` is `""`, `size` is 0 and `language` is `"plaintext"`.
 3. **A parent is always a folder** in the same `projectId` with the same `owner`.
-4. **Soft delete.** `isDeleted: true` hides a node, and deleting a folder also marks every descendant deleted.
+4. **Soft delete.** `isDeleted: true` (with `deletedAt`) hides a node, and deleting a folder also marks every descendant deleted. Once the purge is enabled, the node is removed `FILE_PURGE_DAYS` later.
    - The descendants are found by walking the tree with `$graphLookup`, or by a loop over children.
    - The partial unique index then lets the user create a new item with the same name.
 5. **Name rules:** 1–255 characters; not `.` or `..`; no `/` or `\`. The terminal service writes these names to disk, so they must not be able to escape the workspace.
@@ -302,6 +312,8 @@ One `ioredis` client per service, from `backend/shared/redis.js`, built with `ne
 | `userSessions:<userId>` | **set** of sessionIds | — | 7 days, refreshed at each login | auth | auth (credit refresh) |
 | `projects:<userId>` | string | `Project[]` JSON | **1 hour** (**Change:** never without a TTL) | project | project |
 | `starredProjects:<userId>` | string | `Project[]` JSON | 1 hour | project | project |
+| `projectsVersion:<userId>` | string | integer, `INCR`ed by every project write | 2 hours, set at each write | project | project (cache fill) |
+| `rateLimit:<name>:<id>` | string | integer: requests in the current window. `name` is `login` (`id` = client IP), `aiChat` or `projectCreate` (`id` = user id) | the window, 60 s, set when the window opens (`SET 0 EX 60 NX`, then `INCR`, in one `MULTI`) | gateway | gateway |
 
 `SessionUser`:
 ```json
@@ -315,8 +327,11 @@ Notes
   - Logging out removes only the current session from the set.
 - **Credits are cached.**
   - The balance in `session:*` is a copy; MongoDB holds the real value.
-  - Every credit change rewrites the cached copy. Keep the other fields and keep the TTL: `SET key json KEEPTTL` (Redis ≥ 6).
-- **Cache invalidation.** Any write to a project (create, star, delete, open) runs `DEL projects:<userId> starredProjects:<userId>`.
+  - Every credit change rewrites the cached copy. Keep the other fields and keep the TTL: `SET key json KEEPTTL XX` (Redis ≥ 6). All sessions of the user are read with one `MGET` and written in one `MULTI` (with an `SREM` for each id whose session is gone).
+- **Logging in again replaces the session.** A login that arrives with a `session` cookie deletes that session (and removes it from its user's set) before creating the new one.
+- **Cache invalidation.** Any write to a project (create, star, delete, open, touch) runs, after the MongoDB write, one `MULTI`: `INCR projectsVersion:<userId>`, `EXPIRE` it, and `DEL projects:<userId> starredProjects:<userId>`.
+- **Cache fill (Change).** A read gets the version and the list in one `MULTI`. On a miss it loads from MongoDB and stores the list with a small Lua script that `SET`s it only if `projectsVersion` still has the value it read. Before, a read that loaded just before a write could store its stale list right after the write's `DEL`, and the dashboard showed it for up to an hour. The version only has to stay the same for the length of one MongoDB read, so a counter that restarts after its key expires is safe.
+- **Rate limits.** Fixed windows at the gateway (api-design §2.1). If Redis is down or slow, the request is allowed (fail open). The terminal's `terminal:init` limit is in memory, not here: the terminal service has no Redis access.
 - **Eviction.** On ElastiCache, use `maxmemory-policy volatile-lru`. Every key has a TTL, so this evicts only keys that will expire anyway.
 - **Redis is not durable here.** Losing Redis logs everyone out and empties the caches. No data is lost, so nothing is backed up (ElastiCache backups off).
 
@@ -326,8 +341,8 @@ Notes
 
 | Path | Contents | Lifetime |
 |---|---|---|
-| `WORKSPACE_ROOT/<userId>/<projectId>/` | The project's files as of the last sync (`terminal:init`, then `terminal:sync` after each change). The root folder's *children* are written straight into this directory. **Change:** one folder per user and project; older flat `WORKSPACE_ROOT/<projectId>/` folders are no longer used and can be deleted. | Until the task restarts. With Fargate's ephemeral storage, everything is lost on redeploy. |
-| `WORKSPACE_ROOT/.manifests/<userId>/<projectId>.json` | The relative paths written by the last sync | Same as the workspace |
+| `WORKSPACE_ROOT/<userId>/<projectId>/` | The project's files as of the last sync (`terminal:init`, then `terminal:sync` after each change). The root folder's *children* are written straight into this directory. **Change:** one folder per user and project; older flat `WORKSPACE_ROOT/<projectId>/` folders are no longer used and are deleted by the sweep. | **Change:** deleted by the sweep once no shell uses it and it wasn't used for `WORKSPACE_TTL_HOURS` (default 24); otherwise until the task restarts. With Fargate's ephemeral storage, everything is lost on redeploy. |
+| `WORKSPACE_ROOT/.manifests/<userId>/<projectId>.json` | The relative paths written by the last sync. Its mtime is the workspace's "last used" time: every sync rewrites it, and it is touched when a shell ends. | Deleted with its workspace, or when its workspace is gone and it is older than the TTL |
 
 - **One-way sync, DB → disk**, at init only.
 - Files the shell creates (`node_modules`, build output) are **not** saved back to MongoDB. Edits made in the editor afterwards don't reach disk until the next init.
@@ -335,6 +350,10 @@ Notes
   - Files that were in the previous sync's manifest but are no longer in the tree are deleted, so files deleted in the editor don't remain on disk. **Implementation change:** the plan said to wipe the folder, but that also deleted `node_modules` and build output on every terminal open. Files the shell created itself are left alone.
   - Symlinks at a file's path are replaced, and parent folders are checked with `realpath`, so a symlink can't redirect a write outside the workspace.
   - Resolve each path with `path.resolve` and check that it stays inside the workspace.
+- **Sweep (Change):** at startup and every hour (`services/terminal/lib/workspace.js`).
+  - A 24-hex folder directly under `WORKSPACE_ROOT` that holds only 24-hex folders is a user folder; each project folder in it is deleted (with its manifest) when no shell or starting init uses it and the newest of its own mtime and its manifest's mtime is older than the TTL. An empty user folder is then removed.
+  - A 24-hex folder that holds no 24-hex folder is a legacy flat workspace and is deleted (with `.manifests/<projectId>.json`) by the same age rule. A folder with both is left alone, and so is anything else under the root.
+  - Each deletion runs in that workspace's sync queue and re-checks there, so it never races a sync; a sync queued behind it rebuilds the folder. Symlinks are never followed.
 - **Isolation (P2):** a per-user directory and an unprivileged OS user, or one container per session. See [system-design.md §9](system-design.md#9-security-model).
 
 ---
@@ -351,7 +370,7 @@ Notes
 ## 6. Seed and migration notes
 
 - No migration framework is used. Mongoose creates collections when they are first written to.
-- Run `Model.syncIndexes()` once per service at startup in dev, or by script in prod.
+- Run `Model.syncIndexes()` once per service at startup in dev, or by script in prod. Note: `syncIndexes()` drops indexes the schema doesn't declare, which includes the file service's `deletedAt_ttl`; the file service creates it again at its next start.
 - In production, set `autoIndex: false` and run the script at each deploy.
 - **Upgrading older users.** Users created before `credits` existed get the default of 100 when read. To make it explicit, run once: `db.users.updateMany({ credits: { $exists: false } }, { $set: { credits: 100 } })`.
 - Test data:

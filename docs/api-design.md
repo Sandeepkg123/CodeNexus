@@ -74,8 +74,11 @@ Cookie options. Express spells them `httpOnly`, `secure`, `sameSite` (camelCase)
 | 404 | Not found, or not owned by the caller (we never reveal that a resource exists) |
 | 409 | Conflict: duplicate name, or payment already verified |
 | 413 | Body too large |
+| 429 | Rate limited (`RATE_LIMITED`, with a `Retry-After` header in seconds). See §2.1. |
 | 500 | Server error |
 | 502 | An upstream service or provider failed |
+| 503 | Not configured (AI, payments), the session store is down, or the AI service is shutting down |
+| 504 | The gateway gave up waiting for a service (`UPSTREAM_TIMEOUT`, §2.1) |
 
 ### 1.5 Ownership rule (requirement)
 
@@ -99,11 +102,12 @@ Cookie options. Express spells them `httpOnly`, `secure`, `sameSite` (camelCase)
 | Public path | Env var | Local target | AWS target | `protect` | How it's proxied |
 |---|---|---|---|---|---|
 | `GET /` | — | — | — | no | Answered by the gateway: `"Hello from gateway"`. Also the ALB health check. With a single CloudFront distribution, `/` goes to S3, so smoke-test the gateway through `/api/auth/health` instead. |
+| `GET /health` | — | — | — | no | Answered by the gateway: `200 { success: true, service: "gateway" }`. It reads no session and calls no service (the compose healthcheck uses it). |
 | `GET /api/me` | — | — | — | yes | Answered by the gateway (§2.2) |
 | `/api/auth/*` | `AUTH_SERVICE` | `http://localhost:8001` | `http://auth:8001` | no | `express-http-proxy` |
 | `/api/project/*` | `PROJECT_SERVICE` | `http://localhost:8002` | `http://project:8002` | yes | `proxyWithHeader` (adds `x-user-id`) |
 | `/api/file/*` | `FILE_SERVICE` | `http://localhost:8003` | `http://file:8003` | yes | `proxyWithHeader` |
-| `/api/ai/*` | `AI_SERVICE` | `http://localhost:8004` | `http://ai:8004` | yes | `proxyWithHeader`. Must stream (SSE): no `userResDecorator`, no compression. |
+| `/api/ai/*` | `AI_SERVICE` | `http://localhost:8004` | `http://ai:8004` | yes | `proxyWithHeader`. Must stream (SSE): no `userResDecorator`, no compression, and no upstream timeout. |
 | `/api/payment/*` | `PAYMENT_SERVICE` | `http://localhost:8006` | `http://payment:8006` | yes | `proxyWithHeader` |
 | `/api/terminal/*` | `TERMINAL_SERVICE` | `http://localhost:8005` | `http://terminal:8005` | no | `express-http-proxy` (only `/health` exists) |
 | `/socket.io/*` (WebSocket upgrade) | `TERMINAL_SERVICE` | `http://localhost:8005` | `http://terminal:8005` | session checked at upgrade (**Change**) | `http-proxy` with `ws: true`, through `server.on("upgrade")` |
@@ -117,6 +121,17 @@ Notes
   - The upgrade handler checks `req.url.startsWith("/socket.io/")`; `req.url` is not stripped there.
   - **Change:** it reads the `session` cookie and loads the Redis session. If there is none, it answers `HTTP/1.1 401` and destroys the socket. Otherwise it sets `req.headers["x-user-id"]` and calls `socketProxy.ws(req, socket, head)`.
 - CORS: `cors({ origin: FRONTEND_URL, credentials: true })`. With the single-distribution setup, production is same-origin and CORS is not involved.
+- **Upstream timeout (Change):** a proxied request whose service sends nothing for `UPSTREAM_TIMEOUT_MS` (default 30 s; an idle timeout, so a response that keeps streaming is never cut) gets `504 { message, code: "UPSTREAM_TIMEOUT" }`. A service that can't be reached is still `502 UPSTREAM_ERROR`. `/api/ai/*` (chats stream for minutes) and the `/socket.io/` upgrade have no timeout.
+- **Rate limits (Change):** checked at the gateway before proxying, in Redis (`rateLimit:<name>:<id>`, [database-design.md §3](database-design.md#3-redis)), so every gateway instance shares the counts. Fixed one-minute windows. Over the limit: `429 { message, code: "RATE_LIMITED" }` with `Retry-After`. If Redis is down or slow (300 ms), the request is allowed and the gateway logs it (fail open).
+
+  | Request | Key | Limit per minute | Env var |
+  |---|---|---|---|
+  | `POST /api/auth/login` | client IP (`req.ip`, which honours `trust proxy`) | 10 | `RATE_LIMIT_LOGIN` |
+  | `POST /api/ai/chat` | user id (after `protect`), checked **before** the AI service charges credits | 6 | `RATE_LIMIT_AI_CHAT` |
+  | `POST /api/project` and `POST /api/file/create-root-folder` | user id, one shared bucket | 20 | `RATE_LIMIT_PROJECT_CREATE` |
+
+  The login limit is at the gateway, not in the auth service, because the auth service only sees the gateway's address. `terminal:init` has its own limit in the terminal service (§7.2).
+- **Graceful shutdown:** on SIGTERM the gateway stops accepting connections, closes open terminal WebSockets at once (the client reconnects), lets HTTP requests in flight finish for up to 8 s, then closes Redis and exits. Every service does the same (`backend/shared/shutdown.js`); see [system-design.md §8](system-design.md#8-reliability-and-consistency).
 
 ### 2.2 Gateway endpoints
 
@@ -139,7 +154,8 @@ Router mounted at `/`. Public through `/api/auth`, except `/internal/*`.
 |---|---|---|---|
 | GET | `/api/auth` | `/` | none (smoke test: `"Hello from auth service"`) |
 | POST | `/api/auth/login` | `/login` | none |
-| GET | `/api/auth/logout` | `/logout` | cookie (optional) |
+| POST | `/api/auth/logout` | `/logout` | cookie (optional) |
+| GET | `/api/auth/logout` | `/logout` | cookie (optional). Kept until the frontend switches to POST. |
 | POST | — (blocked) | `/internal/credits/deduct` | `x-internal-key` |
 | POST | — (blocked) | `/internal/credits/add` | `x-internal-key` |
 | GET | `/api/auth/health` | `/health` | none |
@@ -152,8 +168,8 @@ Steps
 1. `await getAuth(app).verifyIdToken(token)`. The `await` is required.
 2. `User.findOne({ firebaseUid: decoded.uid })`. If there is none, create one with `name`, `email`, `avatar: decoded.picture`. `credits` defaults to 100.
    - **Change (P0):** also write a `signup` credit-ledger entry.
-3. `sessionId = crypto.randomUUID()`.
-4. `SET session:<sessionId> <SessionUser JSON> EX 604800`.
+3. **Change:** if the request already carries a `session` cookie (a second login in the same browser, or an account switch), delete that session first (`DEL session:<old>`, `SREM` it from its user's `userSessions` set). Before, the old session stayed valid for the rest of its 7 days.
+4. `sessionId = crypto.randomUUID()`, then `SET session:<sessionId> <SessionUser JSON> EX 604800`.
 5. **Change:** `SADD userSessions:<userId> <sessionId>` and `EXPIRE userSessions:<userId> 604800`.
    - A single string per user, `userSession:<userId>`, would refresh only the newest login's cached credits.
 6. Set the `session` cookie (§1.2).
@@ -162,11 +178,12 @@ Responses
 - `200 { "message": "Login successful", "user": SessionUser }`
 - `400 { message: "Token is required" }`
 - `401 { message: "Invalid or expired token" }`
+- `429 { code: "RATE_LIMITED" }` from the gateway (§2.1)
 - `500`
 
-### 3.2 `GET /api/auth/logout`
+### 3.2 `POST /api/auth/logout` (and `GET`)
 
-`DEL session:<id>`, then `SREM userSessions:<userId> <id>`, then `clearCookie`. It is idempotent: it answers `200 { "message": "Logged out" }` even when there is no session. (GET is kept for now; POST would be stricter.)
+`DEL session:<id>`, then `SREM userSessions:<userId> <id>`, then `clearCookie`. It is idempotent: it answers `200 { "message": "Logged out" }` even when there is no session. **Change:** `POST` is the preferred form (a `GET` can be triggered by a link or an image on another site). `GET` is kept until the frontend switches.
 
 ### 3.3 `POST /internal/credits/deduct`
 
@@ -188,7 +205,7 @@ User.findOneAndUpdate(
 
 Side effects
 - **Change (P0):** write a ledger entry `{ delta: -amount, reason: "ai_request", referenceId }` in the **same MongoDB transaction** as the `$inc` ([database-design §2.2](database-design.md#22-credittransaction-auth-db--credittransactions-p0-change)). It makes the call idempotent: a repeated `referenceId` returns `200 { "credits": 80, "alreadyApplied": true }`, even if the balance is now too low.
-- Refresh the credits in **every** session listed in `userSessions:<userId>`: `GET`, parse, set `credits`, then `SET … KEEPTTL`. Remove ids whose session key is gone.
+- Refresh the credits in **every** session listed in `userSessions:<userId>`: `GET`, parse, set `credits`, then `SET … KEEPTTL XX`. Remove ids whose session key is gone. It takes three round trips however many devices the user has: `SMEMBERS`, one `MGET`, and one `MULTI` with every `SET` and `SREM`.
 - **Change:** rebuilding the session JSON from a document selected with only `credits` would wipe `name`, `email` and `avatar`, and reset the TTL.
 
 ### 3.4 `POST /internal/credits/add`
@@ -211,13 +228,14 @@ All routes use `x-user-id` as `owner`. `Project` is defined in [database-design.
 
 | Method | Public path | Body | Success | Notes |
 |---|---|---|---|---|
-| POST | `/api/project` | `{ name, description? }` | `201 Project` | Clears both list caches. **Change:** then calls the file service `POST /create-root-folder { projectId, name }` with `x-user-id` (the frontend doesn't make that call). Best effort: a failure is logged and the project is still returned; the file service creates a missing root on the first create (§5). |
+| POST | `/api/project` | `{ name, description? }` | `201 Project` | Clears both list caches. **Change:** then calls the file service `POST /create-root-folder { projectId, name }` with `x-user-id` (the frontend doesn't make that call). Best effort: a failure is logged and the project is still returned; the file service creates a missing root on the first create (§5). Rate limited at the gateway: `429 RATE_LIMITED` (§2.1). |
 | GET | `/api/project` | — | `200 Project[]` (newest `updatedAt` first) | Cached as `projects:<userId>`. No projects → `[]` (never `null`). |
 | GET | `/api/project/starred` | — | `200 Project[]` | Cached as `starredProjects:<userId>`. Must be declared before `/:id`. |
-| GET | `/api/project/:id` | — | `200 Project` | Sets `lastOpenedAt = now`. **Change:** also clears the list caches, because `updatedAt` changes. |
+| GET | `/api/project/:id` | — | `200 Project` | Sets `lastOpenedAt = now`. **Change:** without touching `updatedAt` (`timestamps: false`), so opening a project doesn't move it to the top of the dashboard. Clears the list caches, which carry `lastOpenedAt`. |
 | GET | `/api/project/:id/access` | — | `200 { _id, name }` | **Change:** a read-only ownership check for the file, terminal and AI services. It writes nothing (no `lastOpenedAt`, no cache clear). Not owned, unknown or invalid id → `404`. |
-| PATCH | `/api/project/:id` | — | `200 Project` | Toggles `starred`. **Change:** clears **both** caches (clearing one would leave the other stale). |
-| DELETE | `/api/project/:id` | — | `200 { message: "Project deleted" }` | Clears both caches. **Change (P1):** then calls the file service `DELETE /project/:projectId` with `x-user-id`. |
+| PATCH | `/api/project/:id` | — | `200 Project` | Toggles `starred`. **Change:** one atomic update pipeline, `findOneAndUpdate({ _id, owner }, [{ $set: { starred: { $not: ["$starred"] } } }], { updatePipeline: true, timestamps: false })`, so concurrent clicks never lose a toggle (read-then-save could), and `updatedAt` stays. Clears **both** caches (clearing one would leave the other stale). |
+| DELETE | `/api/project/:id` | — | `200 { message: "Project deleted" }` | **Change (P1):** first the file service `DELETE /project/:projectId` (with `x-user-id`) soft-deletes the files; if that call fails the answer is `502 UPSTREAM_ERROR` and the project is kept, so the user can retry (deleting the project first left its files live forever when the call failed). Then the project is deleted, both caches are cleared, and the file call runs once more (best effort) for a file created in between, e.g. by a running AI request. |
+| POST | — (blocked) | — | `200 { message: "Project touched" }` | `/internal/projects/:id/touch`, `x-internal-key` and `x-user-id`. **Change:** sets `updatedAt = now` (nothing else) and clears both caches. The file service calls it after a file or folder is created, saved or deleted, at most once per 30 s per project, so the dashboard order follows real activity. Not owned or unknown → `404`. |
 | GET | `/api/project/health` | — | `200 { success: true, service: "project" }` | |
 
 Validation
@@ -235,7 +253,7 @@ POST /api/project
       "createdAt": "…", "updatedAt": "…" }
 ```
 
-Cache reads `JSON.parse` the cached value before sending it, never the raw string.
+Cache reads `JSON.parse` the cached value before sending it, never the raw string. **Change:** a read that misses stores the list it loaded only if no write happened meanwhile (a version check, [database-design.md §3](database-design.md#3-redis)), so a slow read can't put a stale list back right after a write cleared it.
 
 ---
 
@@ -245,14 +263,14 @@ All queries are scoped by `owner = x-user-id` and `isDeleted: false`. `File` and
 
 | Method | Public path | Body | Success |
 |---|---|---|---|
-| POST | `/api/file/create-root-folder` | `{ projectId, name }` | `200 File` if a root already exists, otherwise `201 File`. `404` if the caller doesn't own the project. |
+| POST | `/api/file/create-root-folder` | `{ projectId, name }` | `200 File` if a root already exists, otherwise `201 File`. `404` if the caller doesn't own the project. Shares the project-create rate limit at the gateway (`429`, §2.1). |
 | POST | `/api/file/create-folder` | `{ projectId, parentId, name }` | `201 File` (`type: "folder"`) |
 | POST | `/api/file/create-file` | `{ projectId, parentId, name, content?, language? }` | `201 File` |
 | POST | `/api/file/update/:id` | `{ name?, content?, baseUpdatedAt? }` | `200 File`. `409 FILE_CHANGED` when `baseUpdatedAt` is stale (see Rules). |
-| DELETE | `/api/file/:id` | — | `200 { message: "Deleted", count }`. Soft delete. **Change:** includes all descendants. |
+| DELETE | `/api/file/:id` | — | `200 { message: "Deleted", count }`. Soft delete (`isDeleted: true`, `deletedAt: now`). **Change:** includes all descendants. Purged `FILE_PURGE_DAYS` later once the purge is enabled (not yet) ([database-design.md §2.4](database-design.md#24-file-file-db--files)). |
 | GET | `/api/file/:id` | — | `200 File` |
 | GET | `/api/file/tree/:projectId` | — | `200 TreeNode[]`, normally `[rootFolder]` with nested `children` |
-| DELETE | `/api/file/project/:projectId` | — | `200 { message, count }`. **Change (P1):** soft-deletes a whole project's files. |
+| DELETE | `/api/file/project/:projectId` | — | `200 { message, count }`. **Change (P1):** soft-deletes a whole project's files (with `deletedAt`). |
 | GET | `/api/file/health` | — | `200 { success: true, service: "file" }` |
 
 Rules
@@ -278,6 +296,7 @@ Rules
   - It comes from the body when given (a body value of `"plaintext"` counts as not given). Otherwise it comes from the extension map in [database-design.md §2.4](database-design.md#24-file-file-db--files), falling back to `"plaintext"`.
   - Monaco uses this value.
 - **Size:** `size = Buffer.byteLength(content, "utf8")`, recomputed on every content update.
+- **Project activity (Change):** after a successful create (file or folder), a save that changed something, or a delete, the file service tells the project service (`POST /internal/projects/:id/touch` with `x-internal-key`, §4) so the project's `updatedAt` follows its files. Fire and forget: it never delays or fails the request. At most once per 30 s per project (per file-service instance). Needs `INTERNAL_API_KEY` in the file and project services; without it the touch is skipped with one warning.
 - **Tree:**
   - Built from a single query.
   - Within each folder: folders first, then names in case-insensitive ascending order.
@@ -328,6 +347,8 @@ Checks before streaming. These return plain JSON responses, not SSE.
 | 402 | `{ message: "Insufficient credits", code: "INSUFFICIENT_CREDITS" }` | the deduction is refused. **Change:** the AI never runs after a failed deduction. |
 | 502 | `{ message: "Credits service unavailable", code: "UPSTREAM_ERROR" }` | the auth service can't be reached |
 | 503 | `{ message, code: "AI_NOT_CONFIGURED" }` | the LLM isn't configured: no provider in `LLM_PROVIDER` has a base URL, key and models, a provider name is unknown, `mock` is combined with another provider, or `mock` runs in production. Checked **before** charging, so nothing is deducted. |
+| 503 | `{ message: "The AI service is restarting. …" }` | the service is shutting down. A shutdown that starts during the deduction refunds it before answering. |
+| 429 | `{ message, code: "RATE_LIMITED" }` | **Change:** more than `RATE_LIMIT_AI_CHAT` (6) chats in a minute. Answered by the gateway (§2.1), so nothing is charged. |
 
 Credits are deducted (`AI_CREDIT_COST`, default 10) **before** streaming starts. The deduction uses `referenceId = requestId` (a UUID made for this request).
 
@@ -369,6 +390,7 @@ Events
 - **On disconnect:** `res.on("close")` sets `disconnected = true` and **aborts the graph through an `AbortController` signal** (**Change**; only stopping the stream would leave the LLM running).
   - **Change:** a run stopped before it delivered anything (no `delta` or `message` text sent, and no write tool started) is refunded, like a failed run. Once text was shown or a write began, Stop keeps the charge, so Stop can't be used to read answers for free.
 - **Refund (Change, P1):** if the run fails before any write event (`*_created`, `*_updated`, `*_deleted`) was sent, call `/internal/credits/add { reason: "refund", referenceId: requestId }`.
+- **Shutdown (Change):** on SIGTERM the service aborts every running chat with a shutdown reason (not a disconnect). Each takes the failure path: refund unless a file was written, then `error { code: "AI_FAILED", message: "The AI service restarted during your request. …", refunded, credits }`, and the stream ends. The process exits once the streams are closed. In docker compose `ai` depends on `auth`, so it is stopped first and the refunds still reach auth.
 - **Limits:** `recursionLimit = AI_RECURSION_LIMIT`. The default is 80, because each tool round trip uses two graph steps. Hitting the limit sends `error { code: "AI_STEP_LIMIT" }` with a friendly message.
 
 What the client does with each event (`components/AIChat.jsx`)
@@ -466,6 +488,9 @@ for (const evt of events) {
 - When the shell exits by itself, the server writes in yellow: `\r\n\x1b[33mShell exited with code <n>\x1b[0m\r\n`, then emits `terminal:exit`.
 - The client emits `terminal:init` inside its `connect` handler, so a reconnect starts a fresh session.
 - **Limits (Change, P1):** one pty per socket, at most 2 per user (inits still starting count too, and the limit is checked again just before the spawn), and a 30-minute idle timeout. Both typing and shell output count as activity, so a running `npm run dev` that keeps printing isn't closed.
+- **Init rate limit (Change):** at most `RATE_LIMIT_TERMINAL_INIT` (10) `terminal:init`s per user per minute that actually start (repeats dropped by the init lock don't count). Over it, the terminal gets the red line "Too many terminal starts. Wait N s, then reopen the terminal." and no shell starts. The count is kept in memory, not Redis: the terminal service deliberately has no Redis access (a user's shell can read the service's environment, and Redis holds every session), and its shells live in that one process anyway.
+- **Workspace cleanup (Change):** at startup and every hour, a workspace that no shell uses (open or starting) and that wasn't synced or used for `WORKSPACE_TTL_HOURS` (default 24) is deleted with its manifest; the next `terminal:init` rebuilds it from the database. "Used" is the newest of the folder's and the manifest's mtime; the manifest is rewritten by every sync and touched when a shell ends. Legacy flat `WORKSPACE_ROOT/<projectId>` folders (and `.manifests/<projectId>.json`) are removed by the same rule, and so are manifests whose folder is gone. See [database-design.md §4](database-design.md#4-terminal-workspace-disk).
+- **Shutdown:** on SIGTERM the service kills every shell, closes Socket.IO (clients reconnect and start a fresh session) and exits.
 
 ---
 
@@ -571,6 +596,8 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `FRONTEND_URL` | `http://localhost:5173` | frontend CloudFront URL |
 | | `REDIS_URL` | `redis://localhost:6379` | `redis://<elasticache-primary-endpoint>:6379` (the gateway task needs it too) |
 | | `AUTH_SERVICE` · `PROJECT_SERVICE` · `FILE_SERVICE` · `AI_SERVICE` · `TERMINAL_SERVICE` · `PAYMENT_SERVICE` | `http://localhost:8001` … `:8006` | `http://auth:8001` · `http://project:8002` · `http://file:8003` · `http://ai:8004` · `http://terminal:8005` · `http://payment:8006` |
+| | `UPSTREAM_TIMEOUT_MS` | optional; default `30000`: a proxied request whose service stays silent this long gets `504 UPSTREAM_TIMEOUT` (never `/api/ai`) | same |
+| | `RATE_LIMIT_LOGIN` · `RATE_LIMIT_AI_CHAT` · `RATE_LIMIT_PROJECT_CREATE` | optional, per minute; defaults `10` (per IP) · `6` (per user) · `20` (per user) (§2.1) | same |
 | auth | `PORT` | `8001` | `8001` |
 | | `NODE_ENV` | `development` | `production` (switches the cookie options) |
 | | `MONGODB_URI` | `mongodb://localhost:27017/auth?directConnection=true` (the local Mongo is a single-node replica set; credit changes use transactions) | Atlas URI `…/auth` |
@@ -581,8 +608,11 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `FIREBASE_AUTH_EMULATOR_HOST` · `FIREBASE_PROJECT_ID` | optional, for the Firebase Auth emulator | never; refused when `NODE_ENV=production` |
 | project | `PORT`, `MONGODB_URI` (`…/project`), `REDIS_URL` | `8002` | |
 | | `FILE_SERVICE_URL` | `http://localhost:8003` | `http://file:8003` (P1: the root folder on create, and the delete cascade) |
+| | `INTERNAL_API_KEY` | same as auth (checks the file service's `/internal/projects/:id/touch`) | same |
 | file | `PORT`, `MONGODB_URI` (`…/file`) | `8003` | |
-| | `PROJECT_SERVICE_URL` | `http://localhost:8002` (code default) | `http://project:8002` (ownership check for `create-root-folder` and the missing-root self-heal) |
+| | `PROJECT_SERVICE_URL` | `http://localhost:8002` (code default) | `http://project:8002` (ownership check for `create-root-folder` and the missing-root self-heal, and the project touch) |
+| | `INTERNAL_API_KEY` | same as auth (sent with the project touch; unset: the touch is skipped) | same |
+| | `FILE_PURGE_DAYS` | optional; default `30`, at least `1`: soft-deleted nodes are removed this many days after `deletedAt` (TTL index). **Not enabled yet** (`lib/purge.js` isn't called at startup). | same |
 | ai | `PORT` | `8004` | |
 | | `FILE_SERVICE_URL` · `AUTH_SERVICE_URL` · `PROJECT_SERVICE_URL` | `http://localhost:8003` · `:8001` · `:8002` | `http://file:8003` · `http://auth:8001` · `http://project:8002` |
 | | `LLM_PROVIDER` | ordered, comma-separated provider list; default `omniroute,groq`. `mock` (alone) is a scripted model with no API key (development only). | `omniroute,groq` |
@@ -604,6 +634,8 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `PROJECT_SERVICE_URL` | `http://localhost:8002` (code default) | `http://project:8002` (ownership check at `terminal:init`) |
 | | `WORKSPACE_ROOT` | `<os.tmpdir()>/codenexus` (default); workspaces are `<WORKSPACE_ROOT>/<userId>/<projectId>` | `/tmp/codenexus` |
 | | `MAX_TERMINALS_PER_USER` · `TERMINAL_IDLE_MINUTES` · `TERMINAL_SHELL` | `2` · `30` · `bash` (falls back to `sh`; `powershell.exe` on Windows) | same |
+| | `RATE_LIMIT_TERMINAL_INIT` | optional; default `10` `terminal:init`s per user per minute (in memory) | same |
+| | `WORKSPACE_TTL_HOURS` | optional; default `24`: an unused workspace is deleted after this many hours (checked hourly) | same |
 | all services | `HOST` | unset: `127.0.0.1` in development, `0.0.0.0` in production | `0.0.0.0` (the compose `full` profile sets it) |
 | payment | `PORT`, `MONGODB_URI` (`…/payment`) | `8006` | |
 | | `RAZORPAY_KEY_ID` · `RAZORPAY_KEY_SECRET` | test keys | test keys, live keys later |
@@ -614,6 +646,8 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | | `VITE_TERMINAL_SERVICE_URL` | `http://localhost:8000` | same as `VITE_SERVER_URL` (or `window.location.origin`) |
 | | `VITE_FIREBASE_API_KEY` · `_AUTH_DOMAIN` · `_PROJECT_ID` · `_STORAGE_BUCKET` · `_MESSAGING_SENDER_ID` · `_APP_ID` | Firebase web config | same |
 | | `VITE_FIREBASE_AUTH_EMULATOR_URL` | optional, dev only (e.g. `http://127.0.0.1:9099`) | — |
+
+Compose gives `INTERNAL_API_KEY` to auth, project, file, ai and payment, never to the terminal. Every backend service there has `init: true`, `stop_grace_period: 10s` and a healthcheck on its own `GET /health` (through `node -e "fetch(…)"`, since the images have no curl), and the gateway starts only once all six services are healthy.
 
 `docker compose --profile full` reads its secrets from a gitignored root `.env` (see the root `.env.example`): `INTERNAL_API_KEY`, `FIREBASE_SERVICE_ACCOUNT`, `LLM_PROVIDER` with the `OMNIROUTE_*` and `GROQ_*` settings, the Razorpay keys, optional Atlas URIs, `GATEWAY_PORT` and `CODENEXUS_NODE_ENV`. Service URLs are fixed to the compose service names.
 
@@ -642,3 +676,5 @@ Each service keeps an `.env` (never committed) and an `.env.example` (committed)
 | `AI_NOT_CONFIGURED` | 503 | No usable LLM model chain (no provider with URL, key and models, or a bad `LLM_PROVIDER`; see §6.1); returned before any credits are deducted |
 | `PAYMENTS_NOT_CONFIGURED` | 503 | The payment service has no Razorpay keys |
 | `UPSTREAM_ERROR` | 502 | A dependent service or provider failed |
+| `UPSTREAM_TIMEOUT` | 504 | The gateway got no answer from a service within `UPSTREAM_TIMEOUT_MS` (default 30 s; §2.1) |
+| `RATE_LIMITED` | 429 | Too many requests of one kind in a minute (login per IP, AI chat and project create per user; §2.1). The `Retry-After` header gives the seconds to wait. |

@@ -433,10 +433,13 @@ Region `ap-south-1`. Follow [system-design.md §10.2](system-design.md#102-aws-r
 - [ ] **Terminal sandbox:**
   - one isolated container per session (for example an ECS `RunTask` per session, or gVisor or Firecracker)
   - no task role, CPU and memory limits, egress limited to the npm registry, workspace on a disk local to that container
-- [ ] `express-rate-limit`:
+- [x] Rate limits, done without `express-rate-limit` (Redis fixed windows at the gateway, fail open; [api-design.md §2.1](api-design.md#21-routing-table)):
   - login: 10/min per IP
-  - chat: 10/min per user
-  - payment create: 5/min per user
+  - chat: 6/min per user, before any credits are charged
+  - project create (and `create-root-folder`): 20/min per user
+  - `terminal:init`: 10/min per user (in memory, in the terminal service)
+- [ ] Rate limit payment create: 5/min per user.
+- [x] Graceful shutdown in every service, compose healthchecks, `init: true` and `stop_grace_period` ([system-design.md §8](system-design.md#8-reliability-and-consistency)).
 - [ ] Razorpay webhook `payment.captured`, following [api-design.md §8.4](api-design.md#84-post-apipaymentwebhook-p2-optional).
 - [ ] Leave `content` out of `/tree` (fetch it lazily with `get_file`).
 - [ ] Persist chat history (`Conversation` model), if decision D6 says yes.

@@ -142,6 +142,8 @@ After any credit change (AI `done`, payment verified), call `getMe()` again so t
   5. block any path containing `/internal`
   6. routes
 - `protect` loads `session:<cookie>` from Redis and sets `req.user`. `proxyWithHeader(target)` adds `x-user-id: req.user._id`.
+- Rate limits in Redis for login (per IP), AI chat and project create (per user), `429 RATE_LIMITED`, failing open when Redis is down; and a 30 s upstream idle timeout (`504 UPSTREAM_TIMEOUT`) on every proxy except `/api/ai` and the WebSocket. Details in [api-design.md §2.1](api-design.md#21-routing-table).
+- `GET /health` answers without a session or any service call (compose healthcheck); `GET /` stays the ALB check.
 - The server is `http.createServer(app)`, so it can register `server.on("upgrade")` for `/socket.io/`. It also authenticates the cookie there (§6.4).
 - The gateway has no `express.json()` of its own. `express-http-proxy` reads request bodies itself, with a default `limit` of `1mb`; the `/api/file` proxy sets `limit: "2mb"`. Only `/api/me` is answered by the gateway itself, and it has no body.
 
@@ -156,15 +158,16 @@ The full route table is in [api-design.md §2](api-design.md#2-gateway-backendga
 
 ### 4.4 Project service (:8002)
 
-- Project CRUD and starring, with Redis list caches (1 h TTL, cleared on every write).
-- Opening a project updates `lastOpenedAt`.
-- On delete it calls the file service to soft-delete the project's files.
+- Project CRUD and starring, with Redis list caches (1 h TTL, cleared on every write; a version check stops a slow read from storing a stale list).
+- Opening a project updates `lastOpenedAt` and starring flips `starred` atomically; neither changes `updatedAt`. File changes do, through the internal touch route the file service calls.
+- On delete it first has the file service soft-delete the project's files (`502` and nothing deleted if that fails), then deletes the project.
 
 ### 4.5 File service (:8003)
 
 - Stores the file and folder tree with an adjacency list (`parentId`).
 - `GET /tree/:projectId` builds the nested tree with a single query.
-- Enforces name rules, unique sibling names and a parent-must-be-folder check, and cascades soft deletes.
+- Enforces name rules, unique sibling names and a parent-must-be-folder check, and cascades soft deletes. Soft-deleted nodes get `deletedAt`; a TTL purge after `FILE_PURGE_DAYS` (30) is implemented but not enabled yet.
+- After a write it "touches" the project (fire and forget, at most once per 30 s per project) so the dashboard order follows file activity.
 - Three callers: the browser (through the gateway), the AI tools and the terminal sync. All three send `x-user-id`.
 
 ### 4.6 AI service (:8004)
@@ -173,7 +176,7 @@ Detailed in §5. In short: `POST /chat` deducts credits, builds a LangGraph agen
 
 ### 4.7 Terminal service (:8005)
 
-Detailed in §6.4. In short: Socket.IO server; on `terminal:init` it syncs the project's files to disk and spawns `bash` (or `powershell.exe` on Windows) through `node-pty`. Keystrokes and output stream over the socket.
+Detailed in §6.4. In short: Socket.IO server; on `terminal:init` it syncs the project's files to disk and spawns `bash` (or `powershell.exe` on Windows) through `node-pty`. Keystrokes and output stream over the socket. `terminal:init` is rate limited per user in memory, and an hourly sweep deletes workspaces unused for `WORKSPACE_TTL_HOURS` (24).
 
 ### 4.8 Payment service (:8006)
 
@@ -408,7 +411,10 @@ All schemas, indexes and Redis keys are in [database-design.md](database-design.
 | Long-lived connections behind proxies | SSE heartbeat every 15 s. Socket.IO's own ping is 25 s. The ALB idle timeout is raised to 300 s. |
 | Redis outage | Login and `protect` fail (503). Project lists fall back to Mongo if Redis errors. |
 | Terminal task restarts | Workspaces are lost, and the client reconnects and re-runs init. Users must save in the editor; terminal-only files are temporary. |
-| Health checks | Every service exposes `GET /health`. The ALB checks the gateway at `GET /`. |
+| Health checks | Every service, the gateway included, exposes `GET /health`; none of them needs a session or calls another service. The ALB checks the gateway at `GET /`. In docker compose every backend service has a healthcheck on it (`node -e "fetch(…)"`; the images have no curl), and the gateway starts only once all six services are healthy. |
+| Graceful shutdown | `backend/shared/shutdown.js`, used by every service. On SIGTERM or SIGINT: stop accepting connections, run the service's hooks (payment: stop the reconcile job and wait for its run; terminal: kill every shell, then close Socket.IO; gateway: close terminal WebSockets; ai: abort running chats, which refund unless a file was written and end with an `error` event), let other requests in flight finish for up to 8 s while idle connections are closed, then close MongoDB and Redis and exit 0. A hard timer exits 1 at 9.5 s, inside compose's `stop_grace_period: 10s`. Compose runs `init: true` (tini forwards signals and reaps the shells' zombies) and stops `ai` and `payment` before `auth`, so their last credit calls still land. |
+| Slow or hung services | The gateway gives up after 30 s without a byte from a service (`504 UPSTREAM_TIMEOUT`), except for AI chats and the terminal WebSocket. |
+| Orphaned data | Project delete soft-deletes the files before it deletes the project, and a TTL purge of soft-deleted files after 30 days is ready but not enabled yet. The terminal sweep deletes unused workspaces after 24 h. |
 | Logging | `morgan` HTTP logs to stdout, collected by CloudWatch Logs (`/ecs/<service>`). Never log tokens, cookies or file contents. |
 
 ## 9. Security model
@@ -435,7 +441,7 @@ All schemas, indexes and Redis keys are in [database-design.md](database-design.
 | Prompt injection through project files | Tools are scoped to one project, and the agent has no shell, no network tools and no access to secrets. The worst case is damage to the user's own project files. |
 | Secrets in git or images | `.gitignore` and `.dockerignore` exclude `.env*` and `serviceAccountKey.json`. In production, ECS task definitions read secrets from Secrets Manager. |
 | AWS root keys | Use an IAM user or role with ECR and ECS permissions, never root access keys |
-| Abuse and cost | Credits act as a rate limit on AI use. P1: `express-rate-limit` on login, chat and payment create. Caps on terminal sessions per user. |
+| Abuse and cost | Credits act as a rate limit on AI use. Rate limits at the gateway (Redis, fail open, no new dependency): login 10/min per IP, AI chat 6/min per user (before any charge), project create 20/min per user; `terminal:init` 10/min per user in the terminal service. Caps on terminal sessions per user. Not yet: payment create. Behind CloudFront and the ALB, `trust proxy` must count both hops, or every user behind one CloudFront edge shares a login bucket. |
 
 ## 10. Deployment
 
@@ -569,6 +575,10 @@ Every row compares an alternative (a simpler approach, or how an earlier version
 | 35 | Dev watcher | `nodemon` | `node --watch` | Built into Node, one less dependency |
 | 36 | LLM provider | OpenRouter with one model (`deepseek/deepseek-chat`) | OmniRoute models first, then Groq, in one `FallbackChatModel`: each agent step goes to the next model when one fails, with cooldowns (§5.1). `maxRetries: 0`, a per-call timeout, `useResponsesApi: false`. OpenRouter is removed. | The user's choice (D1). One missing, rate-limited or unreachable model no longer fails a paid request. |
 | 37 | Terminal file sync | Files are written to disk only when the terminal starts | `terminal:sync` re-syncs the running shell after every file change in the IDE | Files the AI created after the shell started were missing, so `npm install` after an AI build failed |
+| 38 | Shutdown and health | The process dies on SIGTERM; no gateway health route | Graceful shutdown in every service (`shared/shutdown.js`), compose healthchecks, `init: true`, `stop_grace_period` | A deploy cut AI streams without a refund and left the terminal's shells behind |
+| 39 | Rate limits | None | Redis fixed windows at the gateway (login, chat, project create), in memory for `terminal:init`; `429 RATE_LIMITED`, fail open | Login and chat floods, and project-create spam |
+| 40 | Project order and star | Opening a project bumps `updatedAt`; the star toggle reads, flips and saves | `timestamps: false` on open and star; an atomic update pipeline for the star; file changes "touch" the project | Opening reordered the dashboard, and two quick clicks could lose a toggle |
+| 41 | Project delete order | Delete the project, then (best effort) its files | Files first (502 keeps the project), project, files again; a TTL purge of soft-deleted files (implemented, not enabled yet) | A failed cascade left the files live forever, and soft-deleted files were never removed |
 
 ## 13. Open decisions
 
