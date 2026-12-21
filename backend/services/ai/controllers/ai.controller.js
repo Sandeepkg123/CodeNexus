@@ -18,6 +18,7 @@ const AI_RECURSION_LIMIT = Number(process.env.AI_RECURSION_LIMIT) || 80;
 const HEARTBEAT_MS = 15_000;
 const MAX_MESSAGE_LENGTH = 4000;
 const WRITE_EVENTS = new Set(["folder_created", "file_created", "file_updated", "file_deleted"]);
+const WRITE_TOOLS = new Set(["create_folder", "create_file", "update_file", "edit_file", "delete_file"]);
 
 function sendEvent(res, type, data) {
   if (res.writableEnded || res.destroyed) return false;
@@ -54,12 +55,15 @@ const FILE_ARG = /"(?:path|name)"\s*:\s*"((?:[^"\\]|\\.){1,200})"/;
  * delta (text as the model writes it) and tool_pending (a tool call is being
  * written, with the file name once it appears in the arguments).
  */
-function createLiveStream(res) {
+function createLiveStream(res, onText) {
   const calls = new Map(); // "<messageId>:<index>" -> { name, args, file }
   return function onChunk([message, metadata]) {
     if (metadata?.langgraph_node !== "agent" || message?._getType?.() !== "ai") return;
     const text = textOf(message.content);
-    if (text) sendEvent(res, "delta", { id: message.id, content: text });
+    if (text) {
+      onText();
+      sendEvent(res, "delta", { id: message.id, content: text });
+    }
 
     for (const chunk of message.tool_call_chunks ?? []) {
       const key = `${message.id}:${chunk.index ?? 0}`;
@@ -144,6 +148,9 @@ export async function chat(req, res) {
 
   let wroteFiles = false;
   let finalMessage = "";
+  // Something was delivered: text the user has seen (a delta or a message), or a
+  // write tool that started (the file service may have written before Stop arrived).
+  let delivered = false;
 
   /** Give the credits back if no file was changed. Returns whether the refund went through. */
   async function refundUnused() {
@@ -154,6 +161,16 @@ export async function chat(req, res) {
     return true;
   }
 
+  /**
+   * The user pressed Stop (or closed the tab). Refund only when the run had given
+   * nothing yet: no text shown and no file write started. Otherwise Stop would be
+   * a way to get answers for free. The client re-reads its balance after Stop.
+   */
+  async function refundStopped() {
+    const refunded = !delivered && (await refundUnused());
+    console.log(`[ai] request ${requestId} aborted by client${refunded ? " (refunded)" : ""}`);
+  }
+
   try {
     sendEvent(res, "start", { success: true, message: "AI started", requestId });
 
@@ -162,7 +179,9 @@ export async function chat(req, res) {
       { messages: buildHistory(history, message) },
       { streamMode: ["updates", "messages"], recursionLimit: AI_RECURSION_LIMIT, signal: abort.signal }
     );
-    const onLiveChunk = createLiveStream(res);
+    const onLiveChunk = createLiveStream(res, () => {
+      delivered = true;
+    });
 
     for await (const [mode, chunk] of stream) {
       if (disconnected) break;
@@ -176,9 +195,11 @@ export async function chat(req, res) {
         const text = textOf(msg.content).trim();
         if (text) {
           finalMessage = text;
+          delivered = true;
           sendEvent(res, "message", { content: text });
         }
         for (const call of msg.tool_calls ?? []) {
+          if (WRITE_TOOLS.has(call.name)) delivered = true;
           sendEvent(res, "tool_start", { id: call.id, tool: call.name, args: toolArgsSummary(call.args) });
         }
       }
@@ -193,7 +214,9 @@ export async function chat(req, res) {
       }
     }
 
-    if (!disconnected) {
+    if (disconnected) {
+      await refundStopped();
+    } else {
       if (!finalMessage && !wroteFiles) {
         // Nothing said and nothing written (e.g. the model kept sending unreadable
         // tool calls). Don't charge for it, and don't end in a silent "done".
@@ -214,7 +237,7 @@ export async function chat(req, res) {
     }
   } catch (err) {
     if (disconnected || abort.signal.aborted) {
-      console.log(`[ai] request ${requestId} aborted by client`);
+      await refundStopped();
       return;
     }
 

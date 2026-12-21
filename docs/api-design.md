@@ -367,6 +367,7 @@ Events
 
 - `get_tree` and `get_file` results are not sent to the client because they are read-only. There is no generic `tool_result` event.
 - **On disconnect:** `res.on("close")` sets `disconnected = true` and **aborts the graph through an `AbortController` signal** (**Change**; only stopping the stream would leave the LLM running).
+  - **Change:** a run stopped before it delivered anything (no `delta` or `message` text sent, and no write tool started) is refunded, like a failed run. Once text was shown or a write began, Stop keeps the charge, so Stop can't be used to read answers for free.
 - **Refund (Change, P1):** if the run fails before any write event (`*_created`, `*_updated`, `*_deleted`) was sent, call `/internal/credits/add { reason: "refund", referenceId: requestId }`.
 - **Limits:** `recursionLimit = AI_RECURSION_LIMIT`. The default is 80, because each tool round trip uses two graph steps. Hitting the limit sends `error { code: "AI_STEP_LIMIT" }` with a friendly message.
 
