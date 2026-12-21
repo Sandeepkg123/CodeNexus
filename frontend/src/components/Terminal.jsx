@@ -27,12 +27,16 @@ const THEME = {
 // "connecting" (no socket) -> "starting" (socket up, waiting for terminal:ready) -> "ready".
 // If init fails (project not found, too many terminals) the server writes the reason
 // into the terminal in red and the status stays "starting", never a misleading green.
+// "exited": the shell ended (the user typed exit, or the server stopped it when idle); Restart starts a new one.
 const STATUS = {
   connecting: { dot: "bg-amber-400 animate-pulse", label: "Connecting…" },
   starting: { dot: "bg-amber-400", label: "Starting shell…" },
   ready: { dot: "bg-emerald-400", label: "Terminal ready" },
   offline: { dot: "bg-red-400", label: "Terminal disconnected" },
+  exited: { dot: "bg-slate-500", label: "Shell exited" },
 };
+
+const EXIT_LABELS = { idle: "Stopped after inactivity" };
 
 /** A shell in the project's workspace. Only projectId is sent: the server knows who you are. */
 export default function Terminal({ projectId, syncKey = 0 }) {
@@ -40,7 +44,9 @@ export default function Terminal({ projectId, syncKey = 0 }) {
   const terminalRef = useRef(null);
   const socketRef = useRef(null);
   const readyRef = useRef(false);
+  const exitedRef = useRef(false);
   const [status, setStatus] = useState("connecting");
+  const [exitReason, setExitReason] = useState(null);
   const [session, setSession] = useState(0); // bump to restart the shell
 
   useEffect(() => {
@@ -72,11 +78,15 @@ export default function Terminal({ projectId, syncKey = 0 }) {
     const socket = io(TERMINAL_URL, { transports: ["websocket"], withCredentials: true });
     socketRef.current = socket;
     readyRef.current = false;
+    exitedRef.current = false;
+    setExitReason(null);
 
     const emitResize = () => socket.connected && socket.emit("terminal:resize", { cols: terminal.cols, rows: terminal.rows });
 
     setStatus("connecting");
     socket.on("connect", () => {
+      // A dead shell stays dead until Restart; a reconnect must not quietly spawn a new one.
+      if (exitedRef.current) return;
       setStatus("starting");
       safeFit();
       socket.emit("terminal:init", { projectId, cols: terminal.cols, rows: terminal.rows });
@@ -91,10 +101,18 @@ export default function Terminal({ projectId, syncKey = 0 }) {
       const active = document.activeElement;
       if (!active || active === document.body || containerRef.current?.contains(active)) terminal.focus();
     });
-    socket.on("connect_error", () => setStatus("offline"));
+    socket.on("terminal:exit", ({ reason } = {}) => {
+      exitedRef.current = true;
+      readyRef.current = false;
+      setExitReason(reason ?? "exited");
+      setStatus("exited");
+      // Nothing more to say on this socket; Restart opens a new one.
+      socket.disconnect();
+    });
+    socket.on("connect_error", () => !exitedRef.current && setStatus("offline"));
     socket.on("disconnect", () => {
       readyRef.current = false;
-      setStatus("offline");
+      if (!exitedRef.current) setStatus("offline");
     });
 
     const input = terminal.onData((data) => socket.emit("terminal:write", data));
@@ -115,6 +133,7 @@ export default function Terminal({ projectId, syncKey = 0 }) {
       terminalRef.current = null;
       socketRef.current = null;
       readyRef.current = false;
+      exitedRef.current = false;
     };
   }, [projectId, session]);
 
@@ -135,7 +154,15 @@ export default function Terminal({ projectId, syncKey = 0 }) {
         <div className="flex items-center gap-2 text-xs">
           <SquareTerminal className="h-4 w-4 text-muted" />
           <span className={`h-2 w-2 rounded-full ${STATUS[status].dot}`} />
-          <span className="text-muted">{STATUS[status].label}</span>
+          <span className="text-muted">{status === "exited" ? EXIT_LABELS[exitReason] || STATUS.exited.label : STATUS[status].label}</span>
+          {status === "exited" && (
+            <button
+              onClick={() => setSession((s) => s + 1)}
+              className="ml-1 rounded border border-line px-2 py-0.5 text-slate-200 hover:border-accent hover:text-white"
+            >
+              Restart
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-0.5">
           <button
