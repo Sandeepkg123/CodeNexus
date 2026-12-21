@@ -6,6 +6,12 @@ import cookieParser from "cookie-parser";
 import morgan from "morgan";
 
 import protect from "./middleware/protect.js";
+import {
+  chatRateLimit,
+  loginRateLimit,
+  projectCreateRateLimit,
+  rootFolderRateLimit,
+} from "./middleware/rateLimit.js";
 import { blockInternalRoutes, stripSpoofableHeaders } from "./middleware/security.js";
 import { proxyTo, proxyWithHeader } from "./lib/proxy.js";
 import { attachTerminalSocketProxy } from "./lib/terminalSocket.js";
@@ -47,12 +53,14 @@ app.get("/health", health("gateway"));
 app.get("/api/me", protect, (req, res) => res.json(req.user));
 
 // Public: login and logout handle their own auth.
-app.use("/api/auth", proxyTo(SERVICES.auth));
+app.use("/api/auth", loginRateLimit, proxyTo(SERVICES.auth));
 
 // Protected: the services trust the x-user-id that the gateway adds.
-app.use("/api/project", protect, proxyWithHeader(SERVICES.project));
-app.use("/api/file", protect, proxyWithHeader(SERVICES.file, { limit: "2mb" }));
-app.use("/api/ai", protect, proxyWithHeader(SERVICES.ai));
+// Rate limits (429 RATE_LIMITED) run after protect, so they key on the session's user id.
+app.use("/api/project", protect, projectCreateRateLimit, proxyWithHeader(SERVICES.project));
+app.use("/api/file", protect, rootFolderRateLimit, proxyWithHeader(SERVICES.file, { limit: "2mb" }));
+// No upstream timeout: a chat is a Server-Sent Events stream that runs for minutes.
+app.use("/api/ai", protect, chatRateLimit, proxyWithHeader(SERVICES.ai, { timeout: 0 }));
 app.use("/api/payment", protect, proxyWithHeader(SERVICES.payment));
 
 // Terminal: only /health is plain HTTP. The shell itself uses the WebSocket upgrade below.
