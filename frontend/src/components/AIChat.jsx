@@ -12,6 +12,8 @@ import { useAuth } from "../hooks/useAuth.js";
 // The server keeps only the last 6 user/assistant messages (api-design §6.1); don't send more.
 const MAX_HISTORY_MESSAGES = 6;
 
+const STREAM_LOST = "Connection lost before the AI finished. Your files may have changed.";
+
 const SUGGESTIONS = [
   "Build a digital clock with HTML, CSS and JS",
   "Create a todo app with local storage",
@@ -130,6 +132,9 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
     setLoading(true);
     const controller = new AbortController();
     abortRef.current = controller;
+    // started: the event stream opened. finished: it ended with done or error, as every complete run does.
+    let started = false;
+    let finished = false;
 
     try {
       const res = await fetch(`${SERVER_URL}/api/ai/chat`, {
@@ -163,15 +168,23 @@ export default function AIChat({ projectId, onFilesChanged, onNavigate }) {
         return;
       }
 
-      await readEventStream(res, onEvent);
+      started = true;
+      await readEventStream(res, (type, data) => {
+        if (type === "done" || type === "error") finished = true;
+        onEvent(type, data);
+      });
+      if (!finished) push({ role: "error", content: STREAM_LOST });
     } catch (err) {
       if (err.name === "AbortError") push({ role: "error", content: "Stopped." });
-      else push({ role: "error", content: "Connection to the AI was lost. Please try again." });
+      else if (started && !finished) push({ role: "error", content: STREAM_LOST });
+      else if (!finished) push({ role: "error", content: "Connection to the AI was lost. Please try again." });
     } finally {
       abortRef.current = null;
       setLoading(false);
       // Always re-read the balance: Stop or a dropped stream ends without a done/error event.
       refreshUser();
+      // A run cut short may have written files whose events never arrived: re-check the tree and open tabs.
+      if (started && !finished) onFilesChanged?.(null);
     }
   }
 
