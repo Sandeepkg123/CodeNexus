@@ -22,7 +22,9 @@ export async function createPayment(req, res, next) {
     const userId = requireUserId(req);
     if (!paymentsConfigured()) return notConfigured(res);
 
-    const plan = PLANS[req.body?.plan];
+    // Own keys only: PLANS["__proto__"] or PLANS["constructor"] is truthy.
+    const planKey = req.body?.plan;
+    const plan = typeof planKey === "string" && Object.hasOwn(PLANS, planKey) ? PLANS[planKey] : null;
     if (!plan) return res.status(400).json({ message: "Plan is not found", code: "INVALID_PLAN" });
 
     let order;
