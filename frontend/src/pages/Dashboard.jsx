@@ -1,25 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, m } from "motion/react";
-import { FolderPlus, Loader2, Menu, Plus, Search, Star, X } from "lucide-react";
+import { CloudOff, FolderPlus, Menu, Plus, RotateCcw, Search, Star, X } from "lucide-react";
 import toast from "react-hot-toast";
 
 import Sidebar from "../components/Sidebar.jsx";
 import ProjectCard from "../components/ProjectCard.jsx";
 import NewProjectModal from "../components/NewProjectModal.jsx";
 import Logo from "../components/Logo.jsx";
-import {
-  createProject,
-  deleteProject,
-  getAllProjects,
-  getStarredProjects,
-  toggleStar,
-} from "../features/project.js";
+import { createProject, deleteProject, getAllProjects, toggleStar } from "../features/project.js";
 import { errorMessage } from "../utils/axios.js";
 import { canPrefetch, onIdle } from "../utils/idle.js";
 import { preloadProjectPage } from "../routes.js";
-import { removeProject, setProjects, setStarredProjects, upsertProject } from "../redux/projectSlice.js";
+import { removeProject, setProjects, upsertProject } from "../redux/projectSlice.js";
 
 function EmptyState({ starred, searching, onCreate }) {
   return (
@@ -46,47 +40,102 @@ function EmptyState({ starred, searching, onCreate }) {
   );
 }
 
+/** Placeholder cards shaped like ProjectCard, shown only until the first load finishes. */
+function SkeletonGrid() {
+  return (
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" aria-hidden="true">
+      {Array.from({ length: 8 }, (_, i) => (
+        <div key={i} className="flex flex-col rounded-xl border border-line bg-panel p-4 motion-safe:animate-pulse">
+          <div className="h-10 w-10 rounded-lg bg-panel-2" />
+          <div className="mt-4 h-4 w-2/3 rounded bg-panel-2" />
+          <div className="mt-2.5 h-3 w-full rounded bg-panel-2" />
+          <div className="mt-1.5 h-3 w-4/5 rounded bg-panel-2" />
+          <div className="mt-5 h-3 w-1/3 rounded bg-panel-2" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The first load failed, so there is nothing to show: say so instead of "No projects yet". */
+function LoadError({ message, onRetry }) {
+  return (
+    <div role="alert" className="flex flex-col items-center justify-center rounded-2xl border border-red-500/30 bg-red-500/5 px-6 py-16 text-center">
+      <div className="grid h-12 w-12 place-items-center rounded-xl bg-panel-2 text-red-400">
+        <CloudOff className="h-6 w-6" />
+      </div>
+      <h3 className="mt-4 font-medium">Couldn't load your projects</h3>
+      <p className="mt-1 max-w-sm text-sm text-muted">{message}</p>
+      <button onClick={onRetry} className="bg-brand mt-5 flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium text-white">
+        <RotateCcw className="h-4 w-4" /> Retry
+      </button>
+    </div>
+  );
+}
+
 export default function Dashboard() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const userData = useSelector((state) => state.user.userData);
-  const { projects, starredProjects } = useSelector((state) => state.project);
+  const { projects, projectsLoaded } = useSelector((state) => state.project);
 
   const [tab, setTab] = useState("all");
   const [search, setSearch] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null); // the message of the last failed load
   const [showNew, setShowNew] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  // Bumped by every create, star and delete. A list request that started before
+  // one of them may predate it, so its answer is dropped and the list fetched again.
+  const changes = useRef(0);
+  // Cards fade in when the list arrives; a list already in redux shows without the wait.
+  const [cardsAppear] = useState(!projectsLoaded);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // Fetch the IDE's chunk while the dashboard sits idle, so opening a project is instant.
   useEffect(() => (canPrefetch() ? onIdle(preloadProjectPage) : undefined), []);
 
+  // One request: GET /api/project returns every project with its `starred` flag,
+  // so the Starred tab is filtered here instead of calling /api/project/starred.
+  // Projects already in redux (from an earlier visit) show at once; this refreshes them.
+  const loadProjects = useCallback(async () => {
+    const before = changes.current;
+    try {
+      const list = await getAllProjects();
+      if (!mounted.current) return;
+      if (changes.current !== before) return loadProjects();
+      dispatch(setProjects(list));
+      setLoadError(null);
+    } catch (err) {
+      if (mounted.current) setLoadError(errorMessage(err, "Something went wrong while loading them."));
+    }
+  }, [dispatch]);
+
+  const retry = useCallback(() => {
+    setLoadError(null);
+    loadProjects();
+  }, [loadProjects]);
+
   useEffect(() => {
-    if (!userData?._id) return;
-    let cancelled = false;
-    setLoading(true);
-    Promise.all([getAllProjects(), getStarredProjects()])
-      .then(([all, starred]) => {
-        if (cancelled) return;
-        dispatch(setProjects(all));
-        dispatch(setStarredProjects(starred));
-      })
-      .catch((err) => toast.error(errorMessage(err, "Could not load projects")))
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [dispatch, userData?._id]);
+    if (userData?._id) loadProjects();
+  }, [loadProjects, userData?._id]);
 
   const visible = useMemo(() => {
-    const list = tab === "starred" ? starredProjects : projects;
+    const list = tab === "starred" ? projects.filter((p) => p.starred) : projects;
     const q = search.trim().toLowerCase();
     return q ? list.filter((p) => p.name.toLowerCase().includes(q)) : list;
-  }, [tab, projects, starredProjects, search]);
+  }, [tab, projects, search]);
 
   async function handleCreate({ name, description }) {
     // The project service creates the root folder too; ProjectPage still creates it if it's missing.
     const project = await createProject({ name, description });
+    changes.current++;
     dispatch(upsertProject(project));
     setShowNew(false);
     toast.success("Project created");
@@ -95,7 +144,9 @@ export default function Dashboard() {
 
   async function handleToggleStar(project) {
     try {
-      dispatch(upsertProject(await toggleStar(project._id)));
+      const updated = await toggleStar(project._id);
+      changes.current++;
+      dispatch(upsertProject(updated));
     } catch (err) {
       toast.error(errorMessage(err, "Could not update the project"));
     }
@@ -105,6 +156,7 @@ export default function Dashboard() {
     if (!window.confirm(`Delete "${project.name}" and all its files? This can't be undone.`)) return;
     try {
       await deleteProject(project._id);
+      changes.current++;
       dispatch(removeProject(project._id));
       toast.success("Project deleted");
     } catch (err) {
@@ -191,11 +243,28 @@ export default function Dashboard() {
             </div>
           </header>
 
-          <section className="mt-8">
-            {loading ? (
-              <div className="flex items-center gap-2 text-sm text-muted">
-                <Loader2 className="h-4 w-4 animate-spin" /> Loading projects…
+          <section className="mt-8" aria-busy={!projectsLoaded && !loadError}>
+            {projectsLoaded && loadError && (
+              <div
+                role="status"
+                className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-200"
+              >
+                <CloudOff className="h-4 w-4 shrink-0" />
+                <span className="min-w-0 flex-1">Couldn't refresh your projects, so this list may be out of date. {loadError}</span>
+                <button onClick={retry} className="rounded-md px-2 py-0.5 font-medium text-amber-100 hover:bg-amber-500/20">
+                  Retry
+                </button>
               </div>
+            )}
+            {!projectsLoaded ? (
+              loadError ? (
+                <LoadError message={loadError} onRetry={retry} />
+              ) : (
+                <>
+                  <span className="sr-only">Loading projects…</span>
+                  <SkeletonGrid />
+                </>
+              )
             ) : visible.length === 0 ? (
               <EmptyState starred={tab === "starred"} searching={Boolean(search.trim())} onCreate={() => setShowNew(true)} />
             ) : (
@@ -205,6 +274,7 @@ export default function Dashboard() {
                     key={project._id}
                     project={project}
                     index={i}
+                    appear={cardsAppear}
                     onToggleStar={handleToggleStar}
                     onDelete={handleDelete}
                   />

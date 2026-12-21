@@ -3,13 +3,13 @@ import { m } from "motion/react";
 import { formatDistanceToNow } from "date-fns";
 import { FolderOpen, Star, Trash2 } from "lucide-react";
 
-export default function ProjectCard({ project, index = 0, onToggleStar, onDelete }) {
+export default function ProjectCard({ project, index = 0, appear = true, onToggleStar, onDelete }) {
   const navigate = useNavigate();
   const updated = project.updatedAt ? formatDistanceToNow(new Date(project.updatedAt), { addSuffix: true }) : "";
 
   return (
     <m.div
-      initial={{ opacity: 0, y: 12 }}
+      initial={appear ? { opacity: 0, y: 12 } : false}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.25, delay: Math.min(index * 0.04, 0.3) }}
       onClick={() => navigate(`/project/${project._id}`)}
