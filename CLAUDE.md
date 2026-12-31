@@ -6,19 +6,20 @@ Guidance for Claude Code when working in this repository.
 
 **CodeNexus** is a browser code editor with an AI coding agent, similar to Cursor or Bolt. It is a MERN microservices app.
 
-**Status (2026-12-21):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. An improvement pass (bug fixes, streaming chat, IDE and terminal UX, first-load size, reliability) is done too; system-design §12 #38–48 lists what it changed. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real credentials are in the local `.env` files and tested end to end in the browser: Firebase login with Atlas, the OmniRoute → Groq model chain, and a Razorpay test checkout. The per-phase progress table is in `docs/implementation-plan.md`.
+**Status (2026-12-31):** Phases 0–10 are implemented: all seven backend services, the React frontend and the Docker images. An improvement pass (bug fixes, streaming chat, IDE and terminal UX, first-load size, reliability) is done too; system-design §12 #38–48 lists what it changed. Phase 11 (AWS) and Phase 12 (sandbox) remain. Real credentials are in the local `.env` files and tested end to end in the browser: Firebase login with Atlas, the OmniRoute → Groq model chain, and a Razorpay test checkout. The per-phase progress table is in `docs/implementation-plan.md`.
 
 ## Read first
 
 | Doc | Owns |
 |---|---|
+| `README.md` | Public front page: how to clone, set up, run and troubleshoot |
 | `docs/PRD.md` | Features, requirement IDs (AUTH-1, AI-8…), plans and credits rules, scope |
 | `docs/system-design.md` | Architecture, flows, AI graph, security model, AWS topology, **§12 design decisions**, open decisions |
 | `docs/api-design.md` | **Source of truth** for routes, request and response shapes, SSE events, Socket.IO events, internal calls and env vars |
 | `docs/database-design.md` | **Source of truth** for Mongo schemas, indexes and Redis keys |
 | `docs/implementation-plan.md` | Phases 0–12 with checklists and a runnable **Check** for each phase |
 
-If code and the API or DB doc disagree, fix one of them in the same change. Don't let them drift.
+If code and the API or DB doc disagree, fix one of them in the same change. Don't let them drift. The same goes for `README.md` when a setup command, port, env var or key requirement changes.
 
 ## Architecture (quick reference)
 
@@ -42,17 +43,21 @@ Shared code lives in `backend/shared/` (`redis.js`, `db.js`, `internal.js`, `htt
 ```bash
 docker compose up -d                          # Redis + MongoDB (local stand-in for Atlas), bound to 127.0.0.1
 cd backend && npm run install:all             # shared deps + every service's own deps
+for d in backend/gateway backend/services/* frontend; do cp -n "$d/.env.example" "$d/.env"; done   # first setup only (bash, from the repo root)
 cd backend && npm run dev                     # all 7 services (node --watch) via concurrently
 cd backend && npm run dev:<gateway|auth|project|file|ai|terminal|payment>   # one service
 cd frontend && npm install && npm run dev     # :5173
 cd frontend && npm run build                  # production build into frontend/dist
-docker compose --profile full up -d --build   # all services in containers; secrets from the root .env
+docker compose --profile full up -d --build   # all services in containers; secrets from the root .env. Not alongside npm run dev: both use :8000
+docker compose down                           # stop the containers, keep the data (-v deletes it)
 cd backend && docker build --platform linux/amd64 -t <name> -f services/<svc>/Dockerfile .   # gateway: -f gateway/Dockerfile
 ```
 
-Each service reads its own `.env` (copy from `.env.example`). Running **without credentials**:
+Each service reads its own `.env` (copy from `.env.example`). `INTERNAL_API_KEY` must be the same in auth, project, file, ai and payment. The databases a service uses come from its `MONGODB_URI`: when that points to Atlas, the local Mongo container is unused and dev changes go to the real data.
+
+Running **without credentials**:
 - AI: `LLM_PROVIDER=mock` in `services/ai/.env` gives a scripted model (development only). The default, `omniroute,groq`, needs `OMNIROUTE_BASE_URL`, `OMNIROUTE_API_KEY` and `OMNIROUTE_MODELS`, and/or `GROQ_API_KEY`; a provider missing any of them is skipped, and with none left chat returns `503 AI_NOT_CONFIGURED`.
-- Login: set `FIREBASE_AUTH_EMULATOR_HOST` and `FIREBASE_PROJECT_ID` in `services/auth/.env`, and `VITE_FIREBASE_AUTH_EMULATOR_URL` in `frontend/.env`. Development only; auth refuses the emulator when `NODE_ENV=production`.
+- Login: set `FIREBASE_AUTH_EMULATOR_HOST` and `FIREBASE_PROJECT_ID` in `services/auth/.env`, and `VITE_FIREBASE_AUTH_EMULATOR_URL` in `frontend/.env`. The frontend also needs non-empty `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN` and `VITE_FIREBASE_PROJECT_ID` (any placeholder), or sign-in stays off. Development only; auth refuses the emulator when `NODE_ENV=production`.
 - Payments return `503 PAYMENTS_NOT_CONFIGURED` until the Razorpay keys are set.
 
 ## Conventions
